@@ -1097,11 +1097,16 @@
 	    (error 'exception
 		   :log "Server does not identify its IP in its certificate"
 		   :alert :bad-certificate))
-	  (loop for ip in ip-addresses
-		unless (member ip peer-ip-addresses :test #'equalp)
-		  do (error 'exception
-			    :log "IP address mismatch"
-			    :alert :bad-certificate)))))))
+	  ;; Peer IPs may be given as lists or vectors of octets; the
+	  ;; certificate's are octet vectors. Any single match suffices.
+	  (unless (some (lambda (cert-ip)
+			  (some (lambda (peer-ip)
+				  (equalp cert-ip (coerce peer-ip 'vector)))
+				peer-ip-addresses))
+			ip-addresses)
+	    (error 'exception
+		   :log "IP address mismatch"
+		   :alert :bad-certificate)))))))
 
 ;; Define the encryption key size
 ;; 			  Key      IV   Block
