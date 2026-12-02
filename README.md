@@ -215,6 +215,14 @@ request-tunnel (&key certificate private-key ca-certificates
 				 are signed by a CA certificate that is included,
 				 there is no way to "accept" unvalidated certificates.
 
+				 A certification path is built from the peer's
+				 certificate to one of these CA certificates, using
+				 the other certificates the peer sent, in any order.
+				 Issuers must be CAs (basicConstraints, keyUsage) and
+				 respect path length constraints. Certificates signed
+				 with MD5 or SHA-1, or with ECDSA or RSA-PSS (not yet
+				 supported), are not accepted.
+
 		
 		:include-ciphers A list of symbols of cipher suites to add to the
 				 default cipher list.

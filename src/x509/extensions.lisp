@@ -153,18 +153,25 @@
     (setf value (multiple-value-list (parse-der value)))
     (unless (eql (first value) :bit-string)
       (error 'x509-decoding-error :text "Invalid keyUsage extension data"))
-    (let ((bit-string (aref (second value) 1))
-	  usage)
-      (setf
-       (getf usage :digital-signature) (= (ldb (byte 1 0) bit-string) 1)
-       (getf usage :non-repudiation) (= (ldb (byte 1 1) bit-string) 1)
-       (getf usage :key-encipherment) (= (ldb (byte 1 2) bit-string) 1)
-       (getf usage :data-encipherment) (= (ldb (byte 1 3) bit-string) 1)
-       (getf usage :key-agreement) (= (ldb (byte 1 4) bit-string) 1)
-       (getf usage :key-cert-sign) (= (ldb (byte 1 5) bit-string) 1)
-       (getf usage :crl-sign) (= (ldb (byte 1 6) bit-string) 1)
-       (getf usage :encipherment-only) (= (ldb (byte 1 7) bit-string) 1)
-       (getf usage :decipherment-only) (= (ldb (byte 1 8) bit-string) 1))
+    ;; The contents start with the number of unused bits, then the bits.
+    ;; BIT STRING bit n is bit 7 - (n mod 8), counting from the least
+    ;; significant, of octet (floor n 8): bit 0 is the most significant.
+    (let* ((octets (second value))
+	   (usage nil))
+      (flet ((bit-set-p (n)
+	       (let ((index (1+ (floor n 8))))
+		 (and (< index (length octets))
+		      (logbitp (- 7 (mod n 8)) (aref octets index))))))
+	(setf
+	 (getf usage :digital-signature) (bit-set-p 0)
+	 (getf usage :non-repudiation) (bit-set-p 1)
+	 (getf usage :key-encipherment) (bit-set-p 2)
+	 (getf usage :data-encipherment) (bit-set-p 3)
+	 (getf usage :key-agreement) (bit-set-p 4)
+	 (getf usage :key-cert-sign) (bit-set-p 5)
+	 (getf usage :crl-sign) (bit-set-p 6)
+	 (getf usage :encipherment-only) (bit-set-p 7)
+	 (getf usage :decipherment-only) (bit-set-p 8)))
       (setf (key-usage x509) usage))))
 
 (defun parse-qualifier (policy-qualifier-id qualifier)

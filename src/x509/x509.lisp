@@ -612,53 +612,56 @@
           (subseq raw (- contents-start 2) contents-end)
           (subseq raw (- contents-start 2 (bytes-in-int length)) contents-end)))))
 
+(defparameter *certificate-signature-digests* '(:sha224 :sha256 :sha384 :sha512)
+  "Digests accepted in certificate signatures. MD2, MD5 and SHA-1 are not,
+being open to collision attacks.")
+
 (defun verify-signature (subject issuer)
-  (with-slots ((subject-tbs-certificate tbs-certificate)
-               (subject-signature signature)
-               (subject-signature-algorithm signature-algorithm)) subject
+  "True if ISSUER's key verifies the signature on SUBJECT. Never signals:
+malformed or unsupported signatures and keys simply fail to verify."
+  (with-slots ((subject-signature signature)
+	       (subject-signature-algorithm signature-algorithm)) subject
     (with-slots ((issuer-tbs-certificate tbs-certificate)) issuer
-      (let* ((signature-algorithm-id subject-signature-algorithm)
-             (signature-algorithm (car signature-algorithm-id))
-             (digest-algorithm (cdr signature-algorithm-id))
-             (verification-digest (ironclad:digest-sequence
-                                   digest-algorithm
-                                   (get-raw-tbs subject)))
-             (signature (subseq subject-signature 1))
-             (issuer-pk (getf (subject-pki issuer-tbs-certificate)
-                              :subject-public-key)))
-        (case signature-algorithm
-          (:rsa
-           (let ((pub-key (ironclad:make-public-key :rsa
-                                                    :n (getf issuer-pk :modulus)
-                                                    :e (getf issuer-pk :public-exponent))))
-             (setf signature (rsa-encrypt signature pub-key))
-             (unless (= (aref signature 1) 1)
-               (return-from verify-signature nil))
-             (setf signature (subseq signature (1+ (position 0 signature :start 1))))
-             (multiple-value-bind (asn-type digest-info) (parse-der signature)
-               (unless (and (eql asn-type :sequence)
-                            (= (length digest-info) 2))
-                 (return-from verify-signature nil))
-               (destructuring-bind (digest-algorithm digest) digest-info
-                 (declare (ignorable digest-algorithm))
-                 (unless (eql (first digest) :octet-string) (return-from verify-signature nil))
-                 (setf digest (second digest))
-                 (timing-independent-compare verification-digest digest)))))
-          (:dsa
-           (let ((pub-key
-                   (ironclad:make-public-key :dsa
-                                             :p (getf issuer-pk :dsa-p)
-                                             :q (getf issuer-pk :dsa-q)
-                                             :g (getf issuer-pk :dsa-g)
-                                             :y (getf issuer-pk :dsa-public-key))))
-             (multiple-value-bind (asn-type dss-sig-value) (parse-der signature)
-               (unless (and (eql asn-type :sequence)
-                            (= (length dss-sig-value) 2))
-                 (return-from verify-signature nil))
-               (unless (every (lambda (arg) (asn-type-matches-p :integer arg)) dss-sig-value))
-               (destructuring-bind (r s) dss-sig-value
-                 (setf signature (ironclad:make-signature :dsa :r (second r) :s (second s)))
-                 (ironclad:verify-signature pub-key verification-digest signature))))))))))
+      (destructuring-bind (signature-algorithm . digest-algorithm)
+	  subject-signature-algorithm
+	(let (;; The BIT STRING contents, without its unused-bits octet
+	      (signature (subseq subject-signature 1))
+	      (issuer-pk (getf (subject-pki issuer-tbs-certificate)
+			       :subject-public-key)))
+	  (and
+	   ;; The signed and unsigned copies of the algorithm must agree
+	   ;; (RFC 5280 4.1.1.2)
+	   (equal (signature (tbs-certificate subject)) subject-signature-algorithm)
+	   (member digest-algorithm *certificate-signature-digests*)
+	   (handler-case
+	       (case signature-algorithm
+		 (:rsa
+		  ;; Compare against the exact expected encoding (no
+		  ;; lenient parsing of the decrypted block)
+		  (rsassa-pkcs1.5-verify
+		   (ironclad:make-public-key :rsa
+					     :n (getf issuer-pk :modulus)
+					     :e (getf issuer-pk :public-exponent))
+		   (get-raw-tbs subject) signature digest-algorithm))
+		 (:dsa
+		  (multiple-value-bind (asn-type dss-sig-value) (parse-der signature)
+		    (and (eql asn-type :sequence)
+			 (= (length dss-sig-value) 2)
+			 (every (lambda (arg) (asn-type-matches-p :integer arg))
+				dss-sig-value)
+			 (destructuring-bind (r s) dss-sig-value
+			   (ironclad:verify-signature
+			    (ironclad:make-public-key :dsa
+						      :p (getf issuer-pk :dsa-p)
+						      :q (getf issuer-pk :dsa-q)
+						      :g (getf issuer-pk :dsa-g)
+						      :y (getf issuer-pk :dsa-public-key))
+			    (ironclad:digest-sequence digest-algorithm
+						      (get-raw-tbs subject))
+			    (ironclad:make-signature :dsa :r (second r) :s (second s)))))))
+		 ;; ECDSA, RSA-PSS etc. are not supported yet
+		 (otherwise nil))
+	     (error () nil))))))))
 
 (defun time-valid-p (cert)
   (let* ((validity (validity (tbs-certificate cert)))
