@@ -344,3 +344,52 @@ given: *MESSAGE-SIZE* octets echoed back"
     (with-openssl (client (s-client-arguments port))
       (is-true (wait-for client (containing "alert handshake failure"))))
     (is (typep (funcall server) 'error))))
+
+(defparameter *concurrent-connections* 4)
+
+(def-interop-test concurrent-clients
+  "Several cl-tls clients handshaking at once, each with its own s_server"
+  (let* ((ports (loop repeat *concurrent-connections* collect (next-port)))
+	 (servers (mapcar (lambda (port) (start-openssl (s-server-arguments port))) ports)))
+    (unwind-protect
+	 (when (every (lambda (server) (wait-for server (containing "ACCEPT"))) servers)
+	   (let ((clients
+		   (loop for port in ports
+			 for i from 0
+			 collect (let ((port port) (i i))
+				   (in-background
+				    (lambda ()
+				      (multiple-value-bind (reader writer closer socket) (connect port)
+					(unwind-protect
+					     (when reader
+					       (funcall writer (babel:string-to-octets
+								(format nil "client ~D~%" i)))
+					       (funcall closer)
+					       :ok)
+					  (usocket:socket-close socket)))))))))
+	     (loop for client in clients
+		   for server in servers
+		   for i from 0
+		   do (let ((result (funcall client)))
+			(is (eql :ok result) "Client ~D: ~S" i result))
+		      (is-true (wait-for server (containing (format nil "client ~D" i)))))))
+      (mapc #'stop-openssl servers))))
+
+(def-interop-test concurrent-servers
+  "Several s_clients handshaking at once with the cl-tls server"
+  (initialize-test-listener)
+  (let* ((ports (loop repeat *concurrent-connections* collect (next-port)))
+	 (servers (mapcar #'start-echo-server ports))
+	 (clients (mapcar (lambda (port) (start-openssl (s-client-arguments port))) ports)))
+    (unwind-protect
+	 (loop for client in clients
+	       for i from 0
+	       do (when (is-true (wait-for client (containing "Verify return code: 0 (ok)"))
+				 "Client ~D: handshake failed" i)
+		    (send-line client (format nil "client ~D" i))
+		    (is-true (wait-for client (containing (format nil "echo:client ~D" i))))))
+      (mapc #'stop-openssl clients))
+    (loop for server in servers
+	  for i from 0
+	  do (let ((result (funcall server)))
+	       (is (eql :closed result) "Server ~D: ~S" i result)))))

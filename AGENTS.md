@@ -53,4 +53,5 @@ Peer misbehavior should surface as a `tls::exception` with an `:alert` keyword (
 - Insecure suites (`:anon`, `:null`, `:rc4`, `:3des`) are excluded by default and only offered via `:include-ciphers`.
 - The README holds the only API documentation. Update it when public behavior changes.
 - `*debug-stream*` (top of `tls.lisp`) receives debug output; some code still prints to `*standard-output*`.
-- Known gaps: the handshake reassembly buffer in `reassemble-handshake-message` is shared by all sessions (not thread safe); OCSP failures are fatal; the default server DH parameters are a random prime with a random `g`, so pass `:dh-params`.
+- Session state is per session, so separate sessions can run in separate threads; one session must not be used from two threads at once. Listener configuration (`initialize-listener`) is global.
+- Known gaps: OCSP failures are fatal; the default server DH parameters are a random prime with a random `g`, so pass `:dh-params`.

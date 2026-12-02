@@ -208,3 +208,70 @@ suite without one in common"
     (is (equalp (list :secp384r1 (octets #xC0 #x2F)) (choose '(24))))
     (is (equalp (list nil (octets 0 #x9E)) (choose '(256)))
 	"Only FFDHE groups offered: DHE instead")))
+
+;;; Handshake message reassembly
+
+(defun handshake-message (type length)
+  (octets type (tls::integer-to-octets length 3) (random-octets length)))
+
+(defun handshake-records (&rest fragments)
+  "Unprotected handshake records with FRAGMENTS as their contents"
+  (apply #'octets (mapcar (lambda (fragment) (record tls::+handshake+ fragment)) fragments)))
+
+(defun reading-session (data)
+  (make-instance 'tls::client-session
+		 :input-stream (make-instance 'fast-io:fast-input-stream :vector data)))
+
+(defun next-message (session)
+  (tls::reassemble-handshake-message session))
+
+(test reassembly-is-per-session
+  "Octets left over in one session's record are not given to another"
+  (let* ((m1 (handshake-message 2 70))
+	 (m2 (handshake-message 11 30))
+	 (m3 (handshake-message 14 0))
+	 (a (reading-session (handshake-records (octets m1 m2))))
+	 (b (reading-session (handshake-records m3))))
+    (is (equalp m1 (next-message a)))
+    (is (equalp m3 (next-message b)))
+    (is (equalp m2 (next-message a)))))
+
+(test reassembly-across-records
+  (let ((m1 (handshake-message 11 100))
+	(m2 (handshake-message 14 0)))
+    (is (equalp (list m1 m2)
+		(let ((session (reading-session
+				(handshake-records (subseq m1 0 2) ; split header
+						   (subseq m1 2 54)
+						   (octets (subseq m1 54) m2)))))
+		  (list (next-message session) (next-message session))))))
+  (dolist (split '(1 3 4 5 103))
+    (let ((m (handshake-message 11 100)))
+      (is (equalp m (next-message (reading-session
+				   (handshake-records (subseq m 0 split) (subseq m split)))))
+	  "Split at ~D" split)))
+  (let ((m (handshake-message 11 70000)))
+    (is (equalp m (next-message
+		   (reading-session
+		    (apply #'handshake-records
+			   (loop for start from 0 below (length m) by 16384
+				 collect (subseq m start (min (length m) (+ start 16384))))))))
+	"A 70000-octet message in five records")))
+
+(test reassembly-errors
+  (is (eql :illegal-parameter
+	   (outcome (lambda ()
+		      (next-message (reading-session
+				     (handshake-records (octets 11 #xFF #xFF #xFF)))))))
+      "A message longer than the limit")
+  (is (eql :unexpected-message
+	   (outcome (lambda ()
+		      (next-message (reading-session
+				     (octets (record tls::+handshake+ (octets 11 0 0 10 1 2))
+					     (record tls::+application-data+ (octets 1 2 3))))))))
+      "Another record type in the middle of a message")
+  (let ((session (reading-session (record tls::+change-cipher-spec+ (octets 1)))))
+    (setf (slot-value session 'tls::pending-read-state) (tls::make-cipher-state)
+	  (slot-value session 'tls::handshake-buffer) (octets 20 0 0))
+    (is (eql :unexpected-message (outcome (lambda () (tls::get-change-cipher-spec session))))
+	"ChangeCipherSpec in the middle of a handshake message")))

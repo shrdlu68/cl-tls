@@ -24,6 +24,10 @@
 
 (defparameter *max-certificate-chain-length* 20)
 
+(defparameter *max-handshake-message-length* (expt 2 18)
+  "Longest handshake message accepted, in octets. The format allows 2^24 - 1;
+OpenSSL's default limit on a certificate list is 100 KiB.")
+
 (defparameter *allow-legacy-server-connect* nil
   "When false (the default), a client aborts the handshake with servers that
 do not support secure renegotiation (RFC 5746), as OpenSSL does. Such a
@@ -140,7 +144,9 @@ handshake, so the connection may be subject to plaintext injection.")
    (pre-master-secret :accessor pre-master-secret
 		      :initform nil)
    (handshake-messages :accessor handshake-messages
-		       :initform (fast-io:make-octet-vector 0))))
+		       :initform (fast-io:make-octet-vector 0))
+   ;; Received handshake octets not yet returned as a complete message
+   (handshake-buffer :initform (fast-io:make-octet-vector 0))))
 
 (defclass shared-session-slots ()
   ((role :Initform :server
@@ -1346,7 +1352,12 @@ one record"
 	     (error 'tls-error :text (alert-record-to-text content)))
 	    (+change-cipher-spec+
 	     (with-slots (sequence-number-read session-read-state
-			  read-state pending-read-state) session
+			  read-state pending-read-state handshake-buffer) session
+	       ;; Handshake messages must not span a change of keys
+	       (when (plusp (length handshake-buffer))
+		 (error 'exception
+			:log "ChangeCipherSpec received in the middle of a handshake message"
+			:alert :unexpected-message))
 	       (unless (equalp content #(1))
 		 (error 'exception
 			:log "Malformed ChangeCipherSpec"
@@ -1364,74 +1375,33 @@ one record"
 		    :log "Unexpected record type, expected ChangeCiperSpec"
 		    :alert :unexpected-message)))))
 
-(let ((fragment (fast-io:make-octet-vector 0)))
-  (defun reassemble-handshake-message (session &optional handshake-fragment)
-    "Handle defragmentation of handshake messages"
-    (and handshake-fragment
-	 (setf fragment handshake-fragment))
-    (cond ((zerop (length fragment))
-	   (multiple-value-bind (content-type content) (get-record session)
-	     (or (= content-type +handshake+)
-		 (error 'exception
-			:log "Unexpected message. Expected handshake message"
-			:alert :unexpected-message))
-	     (let* ((content-length (- (length content) 4))
-		    (message-length (octets-to-integer content :start 1 :end 4)))
-	       (cond ((> message-length content-length)
-		      (loop
-			while (< (length content) message-length)
-			do
-			   (multiple-value-bind (content-type more-content version)
-			       (get-record session)
-			     (or (= content-type +handshake+)
-				 (error 'exception
-					:log "Unexpected message. Expected handshake message"
-					:alert :unexpected-message))
-			     (setf content (cat-vectors content more-content))))
-		      (if (= (- (length content) 4) message-length)
-			  content
-			  (progn
-			    (setf fragment
-				  (subseq content
-					  (+ 4 (octets-to-integer content :start 1 :end 4))))
-			    (subseq content 0 (+ 4 (octets-to-integer content :start 1 :end 4))))))
-		     ((< message-length content-length)
-		      (setf fragment
-			    (subseq content
-				    (+ 4 (octets-to-integer content :start 1 :end 4))))
-		      (subseq content 0 (+ 4 (octets-to-integer content :start 1 :end 4))))
-		     ((= message-length content-length)
-		      content)))))
-	  (t
-	   (let* ((content (copy-seq fragment))
-		  (content-length (- (length content) 4))
-		  (message-length (octets-to-integer content :start 1 :end 4)))
-	     (setf fragment (adjust-array fragment 0))
-	     (cond ((> message-length content-length)
-		    (loop
-		      while (< (length content) message-length)
-		      do
-			 (multiple-value-bind (content-type more-content version)
-			     (get-record session)
-			   (or (= content-type +handshake+)
-			       (error 'exception
-				      :log "Unexpected message. Expected handshake message"
-				      :alert :unexpected-message))
-			   (setf content (cat-vectors content more-content))))
-		    (if (= (- (length content) 4) message-length)
-			content
-			(progn
-			  (setf fragment
-				(subseq content
-					(+ 4 (octets-to-integer content :start 1 :end 4))))
-			  (subseq content 0 (+ 4 (octets-to-integer content :start 1 :end 4))))))
-		   ((< message-length content-length)
-		    (setf fragment
-			  (subseq content
-				  (+ 4 (octets-to-integer content :start 1 :end 4))))
-		    (subseq content 0 (+ 4 (octets-to-integer content :start 1 :end 4))))
-		   ((= message-length content-length)
-		    content)))))))
+(defun reassemble-handshake-message (session &optional handshake-fragment)
+  "Return the next complete handshake message, header included. Messages
+may span records and a record may hold several (RFC 5246 6.2.1), so
+octets left over are kept in the session's handshake-buffer.
+HANDSHAKE-FRAGMENT is the content of a handshake record the caller has
+already read, if any."
+  (with-slots (handshake-buffer) session
+    (when handshake-fragment
+      (setf handshake-buffer (cat-vectors handshake-buffer handshake-fragment)))
+    (flet ((buffer-at-least (length)
+	     (loop while (< (length handshake-buffer) length)
+		   do (multiple-value-bind (content-type content) (get-record session)
+			(unless (= content-type +handshake+)
+			  (error 'exception
+				 :log "Unexpected message. Expected handshake message"
+				 :alert :unexpected-message))
+			(setf handshake-buffer (cat-vectors handshake-buffer content))))))
+      ;; HandshakeType msg_type, uint24 length
+      (buffer-at-least 4)
+      (let ((length (octets-to-integer handshake-buffer :start 1 :end 4)))
+	(when (> length *max-handshake-message-length*)
+	  (error 'exception
+		 :log (format nil "Handshake message too long: ~D octets" length)
+		 :alert :illegal-parameter))
+	(buffer-at-least (+ 4 length))
+	(prog1 (subseq handshake-buffer 0 (+ 4 length))
+	  (setf handshake-buffer (subseq handshake-buffer (+ 4 length))))))))
 
 (defun get-handshake-message (session &optional handshake-fragment)
   (let ((content (reassemble-handshake-message session handshake-fragment)))
