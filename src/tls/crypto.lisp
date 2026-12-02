@@ -37,24 +37,31 @@
 ;; 		SecurityParameters.server_random +
 ;; 		SecurityParameters.client_random);
 
-(define-symbol-macro endpoint-encryption-key
-    (if (eql role :client)
-	client-write-key
-	server-write-key))
+(defstruct (cipher-state (:conc-name cs-))
+  "Algorithms and keys protecting the records sent in one direction
+(a connection state, RFC 5246 6.1)"
+  (encryption-algorithm nil)		;:aes, :3des, :rc4 or :null
+  (cipher-mode nil)
+  (cipher-type nil)			;:block or :stream
+  (block-size 0)
+  (record-iv-length 0)
+  (mac-algorithm nil)
+  (mac-length 0)
+  (key nil)
+  (mac-key nil)
+  (cipher-object nil))			;Stream cipher state (RC4)
 
-(define-symbol-macro endpoint-decryption-key
-    (if (eql role :client)
-	server-write-key
-	client-write-key))
-
-(defun gen-key-material (client)
-  "Generate the session keying material"
+(defun gen-key-material (session)
+  "Derive the master secret and keys for the negotiated cipher suite, and
+make them the pending read and write states. They take effect when
+ChangeCipherSpec is sent (write) or received (read)."
   (with-slots (master-secret pre-master-secret client-random server-random mac-key-length
 	       enc-key-length role record-iv-length client-write-mac-key
 	       server-write-mac-key client-write-key server-write-key
 	       client-write-iv server-write-iv cipher-type encryption-algorithm
-	       encrypting-cipher-object decrypting-cipher-object)
-      client
+	       cipher-mode block-size mac-algorithm
+	       pending-read-state pending-write-state)
+      session
     (setf master-secret
 	  (prf pre-master-secret "master secret"
 	       (cat-vectors client-random server-random) 48))
@@ -79,18 +86,82 @@
 	(incf key-offset record-iv-length)
 	(setf server-write-iv
 	      (subseq key-block key-offset (+ key-offset record-iv-length)))))
-    ;; (format t "~&Client-write-mac-key: ~S~%" client-write-mac-key)
-    ;; (format t "~&Server-write-mac-key: ~S~%" server-write-mac-key)
-    ;; (format t "~&Client-write-key: ~S~%" client-write-key)
-    ;; (format t "~&Server-write-key: ~S~%" server-write-key)
-    ;; (format t "~&Client-write-iv: ~S~%" client-write-iv)
-    ;; (format t "~&Server-write-iv: ~S~%" server-write-iv)
-    ;; Stream ciphers such as RC4 need to store a cipher state
-    (when (eql encryption-algorithm :rc4)
-      (setf encrypting-cipher-object
-	    (ironclad:make-cipher :arcfour :key endpoint-encryption-key :mode :stream))
-      (setf decrypting-cipher-object
-	    (ironclad:make-cipher :arcfour :key endpoint-decryption-key :mode :stream)))))
+    (flet ((make-state (key mac-key)
+	     (make-cipher-state
+	      :encryption-algorithm encryption-algorithm
+	      :cipher-mode cipher-mode
+	      :cipher-type cipher-type
+	      :block-size block-size
+	      :record-iv-length record-iv-length
+	      :mac-algorithm mac-algorithm
+	      :mac-length mac-key-length
+	      :key key
+	      :mac-key mac-key
+	      ;; Stream ciphers such as RC4 keep state across records
+	      :cipher-object (when (eql encryption-algorithm :rc4)
+			       (ironclad:make-cipher :arcfour :key key
+							      :mode :stream)))))
+      (let ((client (make-state client-write-key client-write-mac-key))
+	    (server (make-state server-write-key server-write-mac-key)))
+	(if (eql role :client)
+	    (setf pending-write-state client pending-read-state server)
+	    (setf pending-write-state server pending-read-state client))))))
+
+;; Signature algorithms (RFC 5246 7.4.1.4.1)
+
+(defparameter *signature-algorithms*
+  '((:sha256 :rsa) (:sha384 :rsa) (:sha512 :rsa) (:sha256 :dsa))
+  "The (hash signature) pairs cl-tls offers to peers and accepts from them,
+in order of preference. SHA-1 and MD5 are excluded (RFC 9155).")
+
+(defun hash-algorithm-code (hash)
+  (ecase hash (:md5 1) (:sha1 2) (:sha224 3) (:sha256 4) (:sha384 5) (:sha512 6)))
+
+(defun signature-algorithm-code (signature)
+  (ecase signature (:rsa 1) (:dsa 2) (:ecdsa 3)))
+
+(defun encode-signature-algorithms (algorithms)
+  "Encode a list of (hash signature) pairs as SignatureAndHashAlgorithm octets"
+  (let ((out (make-octet-vector :length (* 2 (length algorithms)))))
+    (loop for (hash signature) in algorithms
+	  for i from 0 by 2
+	  do (setf (aref out i) (hash-algorithm-code hash)
+		   (aref out (1+ i)) (signature-algorithm-code signature)))
+    out))
+
+(defun decode-signature-algorithm (hash-code signature-code)
+  "The (hash signature) pair for a SignatureAndHashAlgorithm, NIL if unknown"
+  (let ((hash (case hash-code
+		(1 :md5) (2 :sha1) (3 :sha224) (4 :sha256) (5 :sha384) (6 :sha512)))
+	(signature (case signature-code (1 :rsa) (2 :dsa) (3 :ecdsa))))
+    (and hash signature (list hash signature))))
+
+(defun decode-signature-algorithms (octets)
+  "Decode a list of SignatureAndHashAlgorithm values, skipping unknown ones
+such as the RSA-PSS and EdDSA code points peers commonly include"
+  (unless (evenp (length octets))
+    (error 'exception
+	   :log "Odd-length SignatureAndHashAlgorithm list"
+	   :alert :decode-error))
+  (loop for i from 0 below (length octets) by 2
+	for algorithm = (decode-signature-algorithm (aref octets i)
+						    (aref octets (1+ i)))
+	when algorithm collect algorithm))
+
+(defun choose-signature-algorithm (key-type peer-algorithms)
+  "The (hash signature) pair to sign with using a KEY-TYPE (:rsa or :dsa) key.
+PEER-ALGORITHMS lists the pairs the peer accepts, in its order of
+preference, or is :DEFAULT if the peer did not say, in which case RFC 5246
+mandates SHA-1."
+  (if (eql peer-algorithms :default)
+      (list :sha1 key-type)
+      (or (find-if (lambda (algorithm)
+		     (and (eql (second algorithm) key-type)
+			  (member algorithm *signature-algorithms* :test #'equal)))
+		   peer-algorithms)
+	  (error 'exception
+		 :log "No signature algorithm in common with the peer"
+		 :alert :handshake-failure))))
 
 ;; struct {
 ;; SignatureAndHashAlgorithm algorithm;
@@ -98,78 +169,54 @@
 ;;       } DigitallySigned;
 
 (defun digitally-sign (session data)
-  "Create a digitally-signed-struct"
-  (with-slots (extensions-data
-	       authentication-method client-random server-random
-	       key-exchange-method priv-key supported-sig-algos
-	       certificate) session
-    (let* ((supported-signature-algorithms
+  "Create a digitally-signed struct over DATA"
+  (with-slots (role extensions-data authentication-method priv-key
+	       supported-sig-algos certificate) session
+    (destructuring-bind (hash-algorithm signature-algorithm)
+	(if (eql role :server)
+	    ;; ServerKeyExchange: the client's signature_algorithms extension
+	    (choose-signature-algorithm
+	     authentication-method
 	     (supported-signature-algorithms extensions-data))
-	   (algos (or
-		   (loop
-		     for sig in supported-sig-algos
-		     when
-		     (eql (second sig)
-			  (first
-			   (getf (subject-pki
-				  (tbs-certificate (x509-decode (first certificate))))
-				 :algorithm-identifier))) return sig)
-		   (or (and supported-signature-algorithms
-			    (loop
-			      for sig in supported-signature-algorithms
-			      do
-				 (when (eql (second sig) authentication-method)
-				   (return sig))))
-		       (cond ((and (member key-exchange-method
-					   '(:rsa :dhe :dh :ecdh :ecdhe))
-				   (member authentication-method
-					   '(:rsa :psk )))
-			      '(:sha1 :rsa))
-			     ((and (member key-exchange-method '(:dh :dhe))
-				   (eql authentication-method :dsa))
-			      '(:sha1 :dsa))
-			     ((and (member key-exchange-method '(:ecdh :ecdhe))
-				   (eql authentication-method :dsa))
-			      '(:sha1 :ecdsa)))))))
-      (destructuring-bind (hash-algorithm signature-algorithm) algos
-	(fast-io:with-fast-output (out)
-	  (fast-io:fast-write-byte
-	   (ecase hash-algorithm
-	     (:md5 1) (:sha1 2) (:sha224 3) (:sha256 4) (:sha384 5)
-	     (:sha512 6)) out)
-	  (fast-io:fast-write-byte
-	   (case signature-algorithm
-	     (:rsa 1) (:dsa 2) (:ecdsa 3)) out)
-	  (case signature-algorithm
-	    (:dsa
-	     (let* ((digest (ironclad:digest-sequence (first algos) data))
-		    (raw-signature (ironclad:destructure-signature
-				    :dsa
-				    (ironclad:sign-message priv-key digest)))
-		    (signature
-		      (create-asn-sequence
-		       (list (getf raw-signature :r) :integer)
-		       (list (getf raw-signature :s) :integer))))
-	       (fast-io:writeu16-be (length signature) out)
-	       (fast-io:fast-write-sequence signature out)))
-	    (:rsa
-	     (let ((signature
-		     (rsassa-pkcs1.5-sign priv-key data hash-algorithm)))
-	       (fast-io:writeu16-be (length signature) out)
-	       (fast-io:fast-write-sequence signature out)))
-	    (:ecdsa
-	     ;; TODO
-	     )))))))
+	    ;; CertificateVerify: the server's CertificateRequest
+	    (choose-signature-algorithm
+	     (first (getf (subject-pki
+			   (tbs-certificate (x509-decode (first certificate))))
+			  :algorithm-identifier))
+	     supported-sig-algos))
+      (fast-io:with-fast-output (out)
+	(fast-io:fast-write-byte (hash-algorithm-code hash-algorithm) out)
+	(fast-io:fast-write-byte (signature-algorithm-code signature-algorithm) out)
+	(let ((signature
+		(ecase signature-algorithm
+		  (:dsa
+		   (let* ((digest (ironclad:digest-sequence hash-algorithm data))
+			  (raw-signature (ironclad:destructure-signature
+					  :dsa
+					  (ironclad:sign-message priv-key digest))))
+		     (create-asn-sequence
+		      (list (getf raw-signature :r) :integer)
+		      (list (getf raw-signature :s) :integer))))
+		  (:rsa
+		   (rsassa-pkcs1.5-sign priv-key data hash-algorithm)))))
+	  (fast-io:writeu16-be (length signature) out)
+	  (fast-io:fast-write-sequence signature out))))))
 
 (defun verify-signed-data (session data algorithm signature)
+  "Verify a digitally-signed struct. Only the signature algorithms we offered
+(*signature-algorithms*) are accepted."
   (with-slots (pub-key) session
     (flet ((fail () (return-from verify-signed-data nil)))
-      (let ((hash-alg (case (aref algorithm 0)
-			(1 :md5) (2 :sha1) (3 :sha224) (4 :sha256)
-			(5 :sha384) (6 :sha512) (otherwise (fail))))
-	    (signature-alg (case (aref algorithm 1)
-			     (1 :rsa) (2 :dsa) (3 :ecdsa) (otherwise (fail)))))
-	(case signature-alg
+      (destructuring-bind (&optional hash-alg signature-alg)
+	  (decode-signature-algorithm (aref algorithm 0) (aref algorithm 1))
+	(unless (and (member (list hash-alg signature-alg) *signature-algorithms*
+			     :test #'equal)
+		     (typep pub-key (ecase signature-alg
+				      (:rsa 'ironclad:rsa-public-key)
+				      (:dsa 'ironclad:dsa-public-key)
+				      (:ecdsa nil))))
+	  (fail))
+	(ecase signature-alg
 	  (:dsa
 	   (let ((digest (ironclad:digest-sequence hash-alg data)))
 	     (multiple-value-bind (type contents) (parse-der signature)
@@ -183,10 +230,7 @@
 		 (ironclad:verify-signature
 		  pub-key digest (ironclad:make-signature :dsa :r (second r) :s (second s)))))))
 	  (:rsa
-	   (rsassa-pkcs1.5-verify pub-key data signature hash-alg))
-	  (:ecdsa
-	   ;; TODO
-	   nil))))))
+	   (rsassa-pkcs1.5-verify pub-key data signature hash-alg)))))))
 
 (defun sign-dh-params (session params)
   (with-slots (client-random server-random) session

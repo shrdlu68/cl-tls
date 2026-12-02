@@ -4,6 +4,50 @@
 
 (defgeneric parse-extension (session extension-data type))
 
+(defconstant +renegotiation-info+ #xff01)
+
+(defun parse-hello-extensions (data)
+  "Split the extensions block of a hello message into a list of
+(extension-type . extension-data). Signals a decode_error exception if the
+block is malformed or contains more than one extension of the same type."
+  (flet ((fail (why)
+	   (error 'exception
+		  :log (format nil "Malformed hello extensions: ~A" why)
+		  :alert :decode-error)))
+    (let ((len (length data))
+	  (pos 0)
+	  (extensions nil))
+      (loop
+	while (< pos len)
+	do (when (> (+ pos 4) len)
+	     (fail "truncated extension header"))
+	   (let* ((type (octets-to-integer data :start pos :end (+ pos 2)))
+		  (end (+ pos 4 (octets-to-integer data :start (+ pos 2)
+							:end (+ pos 4)))))
+	     (when (> end len)
+	       (fail "extension data overruns the extensions block"))
+	     (when (assoc type extensions)
+	       (fail (format nil "duplicate extension type ~D" type)))
+	     (push (cons type (subseq data (+ pos 4) end)) extensions)
+	     (setf pos end)))
+      (nreverse extensions))))
+
+(defun create-renegotiation-info (renegotiated-connection)
+  "A renegotiation_info extension (RFC 5746) carrying RENEGOTIATED-CONNECTION,
+an octet vector that is empty for an initial handshake"
+  (pack-extension :renegotiation-info
+		  (cat-vectors (make-octet-vector
+				:initial-contents
+				(list (length renegotiated-connection)))
+			       renegotiated-connection)))
+
+(defun renegotiation-info-matches-p (extension-data renegotiated-connection)
+  "True if EXTENSION-DATA is a renegotiation_info body carrying exactly
+RENEGOTIATED-CONNECTION"
+  (and (= (length extension-data) (1+ (length renegotiated-connection)))
+       (= (aref extension-data 0) (length renegotiated-connection))
+       (equalp (subseq extension-data 1) renegotiated-connection)))
+
 (defmethod parse-extension (session extension-data (type (eql :server-name)))
   (with-slots (extensions-data) session
     (fast-io:with-fast-input (server-name-list extension-data)
@@ -54,27 +98,22 @@
   (with-slots (extensions-data) session
     (setf (client-certificate-url extensions-data) t)))
 
-(defmethod parse-extension (session extension-data (type (eql :signature-algorithm)))
-  (flet ((fail ()
-	   (error 'exception
-		  :log "Bad SignatureAlgorithm extension-data"
-		  :alert :decode-error)))
-    (let ((len (- (length extension-data) 2)))
-      (unless (evenp len) (fail))
-      (with-slots (extensions-data) session
-	(setf (supported-signature-algorithms extensions-data)
-	      (loop
-		for hash from 2 by 2 below len
-		for sig from 3 by 2 below len
-		collecting
-		(list
-		 (case (aref extension-data hash)
-		   (1 :md5) (2 :sha1) (3 :sha224)
-		   (4 :sha256) (5 :sha384) (6 :sha512)
-		   (otherwise (fail)))
-		 (case (aref extension-data sig)
-		   (1 :rsa) (2 :dsa) (3 :ecdsa)
-		   (otherwise (fail))))))))))
+(defun parse-signature-algorithms-extension (extension-data)
+  "Decode a signature_algorithms extension into (hash signature) pairs"
+  (unless (and (>= (length extension-data) 2)
+	       (= (octets-to-integer extension-data :start 0 :end 2)
+		  (- (length extension-data) 2)))
+    (error 'exception
+	   :log "Bad signature_algorithms extension"
+	   :alert :decode-error))
+  (decode-signature-algorithms (subseq extension-data 2)))
+
+(defun create-signature-algorithms ()
+  "A signature_algorithms extension listing *signature-algorithms*"
+  (let ((algorithms (encode-signature-algorithms *signature-algorithms*)))
+    (pack-extension :signature-algorithms
+		    (cat-vectors (integer-to-octets (length algorithms) 2)
+				 algorithms))))
 
 (defmethod parse-extension (session extension-data (type (eql :trusted-ca-keys)))
   ;; TODO
@@ -96,6 +135,7 @@
 				  (:signature-algorithms 13) (:server-name 0)
 				  (:max-fragment-length 1) (:trusted-ca-keys 3)
 				  (:truncated-hmac 4) (:status-request 5)
+				  (:renegotiation-info +renegotiation-info+)
 				  (otherwise (error "Unsupported extension type")))
 				2))
     (replace ext (integer-to-octets ext-len 2) :start1 2)

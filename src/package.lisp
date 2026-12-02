@@ -7,6 +7,7 @@
 
 (export '(;; TLS
 	  request-tunnel initialize-listener accept-tunnel
+	  *allow-legacy-server-connect* *signature-algorithms*
 	  tls-stream-error tls-error tunnel-closed
 	  
 	  ;; ASN.1

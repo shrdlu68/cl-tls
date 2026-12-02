@@ -1,5 +1,9 @@
 (in-package :cl-tls)
 
+;; RFC 5746 signaling cipher suite value: a client includes it to
+;; indicate support for secure renegotiation. It is never negotiated.
+(defparameter +TLS_EMPTY_RENEGOTIATION_INFO_SCSV+      (fast-io:octets-from #(#x0 #xFF)))
+
 ;; Block sizes
 (defparameter +3des-block-size+ 8)
 (defparameter +aes-block-size+ 16)

@@ -247,6 +247,16 @@ request-tunnel (&key certificate private-key ca-certificates
 				   This is checked against the ip-address values
 				   in the subject alternative name extension
 			       	   of the certificate presented by the peer.
+
+		Secure renegotiation (RFC 5746) is required of servers by default:
+		the handshake is aborted if the server does not support it. Bind
+		cl-tls:*allow-legacy-server-connect* to true to connect to such
+		servers anyway (renegotiation with them is still refused).
+
+		cl-tls:*signature-algorithms* lists the (hash signature) pairs,
+		such as (:sha256 :rsa), that cl-tls offers to peers and accepts
+		from them, in order of preference. SHA-1 and MD5 are not included
+		(RFC 9155).
 ```
 
 ```

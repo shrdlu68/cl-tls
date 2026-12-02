@@ -24,6 +24,12 @@
 
 (defparameter *max-certificate-chain-length* 20)
 
+(defparameter *allow-legacy-server-connect* nil
+  "When false (the default), a client aborts the handshake with servers that
+do not support secure renegotiation (RFC 5746), as OpenSSL does. Such a
+server cannot tell a renegotiation spliced in by an attacker from an initial
+handshake, so the connection may be subject to plaintext injection.")
+
 (define-condition exception (error)
   ((log :initarg :log :accessor log-info)
    (alert :initarg :alert :accessor alert)))
@@ -45,7 +51,7 @@
 			   :initform nil
 			   :accessor client-certificate-url)
    (supported-signature-algorithms :initarg :supported-signature-algorithms
-				   :initform nil
+				   :initform :default
 				   :accessor supported-signature-algorithms)))
 
 (defclass session ()
@@ -83,6 +89,10 @@
    (dh-Y :initform nil)
    (dhe-private-key :initform nil)
    (extensions-data :initform (make-instance 'hello-extensions))
+   ;; RFC 5746 secure renegotiation
+   (secure-renegotiation :initform nil)
+   (client-verify-data :initform nil)	;From the last completed handshake
+   (server-verify-data :initform nil)
    ;; Key size
    (mac-key-length :initform 0)
    (enc-key-length :initform 0)
@@ -113,8 +123,11 @@
 	    :initform nil)
    (priv-key :initarg :private-key
 	     :initform nil)
-   (encrypting-cipher-object :initform nil)
-   (decrypting-cipher-object :initform nil)
+   ;; Connection states (RFC 5246 6.1): NIL means no protection
+   (read-state :initform nil)
+   (write-state :initform nil)
+   (pending-read-state :initform nil)
+   (pending-write-state :initform nil)
    (pre-master-secret :accessor pre-master-secret
 		      :initform nil)
    (handshake-messages :accessor handshake-messages
@@ -159,6 +172,10 @@
 (defclass client-session (session)
   ((role :initform :client)))
 
+(defun renegotiating-p (session)
+  "True if a previous handshake has completed on this session"
+  (and (slot-value session 'server-verify-data) t))
+
 (defun get-session-id ()
   (get-random-octets 4))
 
@@ -179,217 +196,168 @@
     (stream-error ()
       (error 'tls-stream-error))))
 
+(defconstant +max-plaintext-length+ (expt 2 14)
+  "Maximum length of a TLSPlaintext fragment")
+
 (defgeneric encrypt (session plaintext))
 
 (defmethod encrypt ((session session) plaintext)
-  (with-slots (role encryption-algorithm client-write-key server-write-key
-	       record-iv-length cipher-mode encrypting-cipher-object)
-      session
-    (case encryption-algorithm
-      (:aes
+  "Encrypt PLAINTEXT in place under the current write state. For block
+ciphers, the first record-iv-length octets are the record's explicit IV,
+which is left in the clear."
+  (let* ((state (slot-value session 'write-state))
+	 (iv-length (cs-record-iv-length state)))
+    (ecase (cs-encryption-algorithm state)
+      ((:aes :3des)
        (ironclad:encrypt-in-place
-	(ironclad:make-cipher :aes
-			      :key endpoint-encryption-key
-			      :mode cipher-mode
-			      :initialization-vector (subseq plaintext 0 record-iv-length))
-	plaintext :start record-iv-length))
-      (:3des
-       (ironclad:encrypt-in-place
-	(ironclad:make-cipher
-	 :3des
-	 :key endpoint-encryption-key
-	 :mode cipher-mode
-	 :initialization-vector (subseq plaintext 0 record-iv-length))
-	plaintext :start record-iv-length))
+	(ironclad:make-cipher (cs-encryption-algorithm state)
+			      :key (cs-key state)
+			      :mode (cs-cipher-mode state)
+			      :initialization-vector (subseq plaintext 0 iv-length))
+	plaintext :start iv-length))
       (:rc4
-       (ironclad:encrypt-in-place encrypting-cipher-object plaintext)))))
+       (ironclad:encrypt-in-place (cs-cipher-object state) plaintext))
+      (:null nil))))
 
 (defgeneric decrypt (session ciphertext))
 
 (defmethod decrypt ((session session) ciphertext)
-  (with-slots (role encryption-algorithm client-write-key server-write-key
-	       record-iv-length cipher-mode decrypting-cipher-object)
-      session
-    (case encryption-algorithm
-      (:aes
+  "Decrypt CIPHERTEXT in place under the current read state"
+  (let* ((state (slot-value session 'read-state))
+	 (iv-length (cs-record-iv-length state)))
+    (ecase (cs-encryption-algorithm state)
+      ((:aes :3des)
        (ironclad:decrypt-in-place
-	(ironclad:make-cipher
-	 :aes
-	 :key endpoint-decryption-key
-	 :mode cipher-mode
-	 :initialization-vector (subseq ciphertext 0 record-iv-length))
-	ciphertext :start record-iv-length))
-      (:3des
-       (ironclad:decrypt-in-place
-	(ironclad:make-cipher
-	 :3des
-	 :key endpoint-decryption-key
-	 :mode cipher-mode
-	 :initialization-vector (subseq ciphertext 0 record-iv-length))
-	ciphertext :start record-iv-length))
+	(ironclad:make-cipher (cs-encryption-algorithm state)
+			      :key (cs-key state)
+			      :mode (cs-cipher-mode state)
+			      :initialization-vector (subseq ciphertext 0 iv-length))
+	ciphertext :start iv-length))
       (:rc4
-       (ironclad:decrypt-in-place decrypting-cipher-object ciphertext)))))
+       (ironclad:decrypt-in-place (cs-cipher-object state) ciphertext))
+      (:null nil))))
 
-(define-symbol-macro endpoint-mac-encryption-key
-    (if (eql role :client)
-	client-write-mac-key
-	server-write-mac-key))
-
-(define-symbol-macro endpoint-mac-decryption-key
-    (if (eql role :client)
-	server-write-mac-key
-	client-write-mac-key))
+(defun record-mac (state sequence-number version content-type message)
+  "The MAC of a record (RFC 5246 6.2.3.1)"
+  (let ((hmac (ironclad:make-hmac (cs-mac-key state) (cs-mac-algorithm state)))
+	(mac-seed (make-array (+ 8 1 2 2 (length message)) :element-type 'octet)))
+    ;; seq_num
+    (replace mac-seed (integer-to-octets sequence-number 8))
+    ;; TLSCompressed.type
+    (setf (aref mac-seed 8) content-type)
+    ;; TLSCompressed.version
+    (replace mac-seed version :start1 9)
+    ;; TLSCompressed.length
+    (replace mac-seed (integer-to-octets (length message) 2) :start1 11)
+    ;; TLSCompressed.fragment
+    (replace mac-seed message :start1 13)
+    (ironclad:update-hmac hmac mac-seed)
+    (ironclad:hmac-digest hmac)))
 
 (defun calculate-mac (session content-type message)
-  (with-slots
-	(role version mac-algorithm client-write-mac-key
-	 server-write-mac-key sequence-number-write) session
-    (let ((hmac (ironclad:make-hmac endpoint-mac-encryption-key mac-algorithm))
-	  (mac-seed (make-array (+ 8 1 2 2 (length message)) :element-type 'octet)))
-      ;; seq_num
-      (replace mac-seed (integer-to-octets sequence-number-write 8))
-      ;; TLSCompressed.type
-      (setf (aref mac-seed 8) content-type)
-      ;; TLSCompressed.version
-      (replace mac-seed version :start1 9)
-      ;; TLSCompressed.length
-      (replace mac-seed (integer-to-octets (length message) 2) :start1 11)
-      ;; TLSCompressed.fragment
-      (replace mac-seed message :start1 13)
-      (ironclad:update-hmac hmac mac-seed)
-      (ironclad:hmac-digest hmac))))
+  "MAC of an outgoing record"
+  (with-slots (write-state sequence-number-write version) session
+    (record-mac write-state sequence-number-write version content-type message)))
 
 (defun calculate-verification-mac (session content-type message)
-  (with-slots
-	(role version mac-algorithm client-write-mac-key
-	 server-write-mac-key sequence-number-read) session
-    (let ((hmac (ironclad:make-hmac endpoint-mac-decryption-key mac-algorithm))
-	  (mac-seed (make-array (+ 8 1 2 2 (length message)) :element-type 'octet))
-	  mac)
-      ;; seq_num
-      (replace mac-seed (integer-to-octets sequence-number-read 8))
-      ;; TLSCompressed.type
-      (setf (aref mac-seed 8) content-type)
-      ;; TLSCompressed.version
-      (replace mac-seed version :start1 9)
-      ;; TLSCompressed.length
-      (replace mac-seed (integer-to-octets (length message) 2) :start1 11)
-      ;; TLSCompressed.fragment
-      (replace mac-seed message :start1 13)
-      (ironclad:update-hmac hmac mac-seed)
-      (setf mac (ironclad:hmac-digest hmac))
-      mac
-      )))
+  "Expected MAC of an incoming record"
+  (with-slots (read-state sequence-number-read version) session
+    (record-mac read-state sequence-number-read version content-type message)))
 
 (defgeneric ciphertext-to-compressed (session content-type ciphertext))
 
 (defmethod ciphertext-to-compressed ((session session) content-type ciphertext)
-  (with-slots
-	(role cipher-type encryption-algorithm block-size mac-key-length
-	 record-iv-length client-write-mac-key server-write-mac-key
-	 mac-algorithm sequence-number-write version)
-      session
-    (decrypt session ciphertext)
-    (case cipher-type
-      (:block
-	  ;; Length checks
-	  (when (< (length ciphertext) (+ record-iv-length mac-key-length 1))
-	    (error 'exception
-		   :log "Incorrect encoding of GenericBlockCipher struct"
-		   :alert :decode-error))
-	(let* ((padding-length (aref ciphertext (1- (length ciphertext))))
-	       (content-length
-		 (- (length ciphertext)
-		    (+ record-iv-length mac-key-length padding-length 1)))
-	       (random-content-length (aref (get-random-octets 1) 0))
-	       verify-mac
-	       content)
-	  ;; As a countermeasure against padding oracle attacks, don't process
-	  ;; the padding. The MAC will fail anyway in case of tampering.
-	  ;; Append 256 bytes to the end of the plaintext to prevent out-of-bounds
-	  ;; errors.
-	  (setf ciphertext (cat-vectors ciphertext (get-random-octets 256)))
-	  (setf content (subseq ciphertext record-iv-length
-				(+ record-iv-length (if (< content-length 0)
-							random-content-length
-							content-length))))
-	  (setf verify-mac (calculate-verification-mac session content-type content))
-	  (unless (timing-independent-compare
-		   verify-mac
-		   (subseq ciphertext (+ record-iv-length content-length)
-			   (+ record-iv-length content-length mac-key-length)))
-	    (error 'exception
-		   :log "Invalid MAC in GenericBlockCipher struct"
-		   :alert :bad-record-mac))
-	  content))
-      (:stream
-       (unless (> (length ciphertext) mac-key-length)
-	 (error 'exception
-		:log "Incorrect encoding of GenericStreamCipher struct"
-		:alert :decode-error))
-       (let* ((content-length (- (length ciphertext) mac-key-length))
-	      (content (subseq ciphertext 0 content-length))
-	      (verify-mac (calculate-verification-mac session content-type content)))
-	 (unless (timing-independent-compare verify-mac
-					     (subseq ciphertext content-length))
-	   (error 'exception
-		  :log "Invalid MAC in GenericStreamCipher struct"
-		  :alert :bad-record-mac))
-	 content)))))
+  "Decrypt and authenticate a record under the current read state, returning
+its content. Any failure is reported as bad_record_mac, with no distinction
+between bad padding and a bad MAC (RFC 5246 6.2.3.2)."
+  (let* ((state (slot-value session 'read-state))
+	 (mac-length (cs-mac-length state)))
+    (flet ((bad-record-mac (why)
+	     (error 'exception :log why :alert :bad-record-mac)))
+      (ecase (cs-cipher-type state)
+	(:block
+	 (let* ((iv-length (cs-record-iv-length state))
+		(block-size (cs-block-size state))
+		(length (- (length ciphertext) iv-length)))
+	   ;; GenericBlockCipher: the IV, then whole blocks holding at
+	   ;; least the MAC and the padding_length octet
+	   (unless (and (plusp length)
+			(zerop (mod length block-size))
+			(> length mac-length))
+	     (bad-record-mac "Invalid GenericBlockCipher length"))
+	   (decrypt session ciphertext)
+	   (let* ((end (length ciphertext))
+		  (padding-length (aref ciphertext (1- end)))
+		  (padding-ok
+		    (and (<= (+ padding-length 1 mac-length) length)
+			 ;; Every padding octet must equal padding_length.
+			 ;; Check them all rather than stopping at the first
+			 ;; mismatch.
+			 (zerop (loop for i from (- end padding-length 1) below end
+				      sum (logxor (aref ciphertext i) padding-length)))))
+		  ;; With bad padding, carry on as if there were none, so
+		  ;; that a MAC is computed either way
+		  (content-end (- end mac-length
+				  (if padding-ok (1+ padding-length) 1)))
+		  (content (subseq ciphertext iv-length content-end))
+		  (mac-ok (timing-independent-compare
+			   (calculate-verification-mac session content-type content)
+			   (subseq ciphertext content-end (+ content-end mac-length)))))
+	     (unless (and padding-ok mac-ok)
+	       (bad-record-mac "Bad padding or MAC in GenericBlockCipher"))
+	     content)))
+	(:stream
+	 (unless (>= (length ciphertext) mac-length)
+	   (bad-record-mac "Invalid GenericStreamCipher length"))
+	 (decrypt session ciphertext)
+	 (let* ((content-length (- (length ciphertext) mac-length))
+		(content (subseq ciphertext 0 content-length)))
+	   (unless (timing-independent-compare
+		    (calculate-verification-mac session content-type content)
+		    (subseq ciphertext content-length))
+	     (bad-record-mac "Invalid MAC in GenericStreamCipher"))
+	   content))))))
 
 (defun encrypt-and-send (session content-type content
 			 &key (start 0) (end (length content)))
-  (with-slots
-	(cipher-type encryption-algorithm block-size mac-key-length record-iv-length
-	 session-write-mac-key mac-algorithm sequence-number-write version)
-      session
-    (case cipher-type
+  "Protect CONTENT[START, END) under the current write state and send it as
+one record"
+  (let* ((state (slot-value session 'write-state))
+	 (mac-length (cs-mac-length state))
+	 (content-length (- end start))
+	 (mac (calculate-mac session content-type (subseq content start end))))
+    (ecase (cs-cipher-type state)
       (:block
-	  ;; The padding_length is exclusive of the padding_length itself
-	  (let* ((content-length (- end start))
-		 (padding-length (- block-size
-				    (mod (+ content-length mac-key-length 1)
-					 block-size)))
-		 (generic-block-cipher (make-array (+ record-iv-length content-length
-						      mac-key-length
-						      padding-length 1)
-						   :element-type 'octet)))
-	    ;; Write the IV
-	    ;; (Must write into the record itself: a SUBSEQ here would be a copy.)
-	    (replace generic-block-cipher (get-random-octets record-iv-length))
-	    ;; Content
-	    (replace generic-block-cipher content
-		     :start1 record-iv-length
-		     :start2 start :end2 end)
-	    ;; Calculate the MAC
-	    (replace generic-block-cipher
-		     (calculate-mac session content-type content)
-		     :start1 (+ record-iv-length content-length))
-	    ;; Pad
-	    (fill generic-block-cipher padding-length
-		  :start (+ record-iv-length content-length mac-key-length))
-	    ;; Encrypt the block in-place
-	    (encrypt session generic-block-cipher)
-	    ;; Send
-	    (send-record session content-type generic-block-cipher)))
+       (let* ((iv-length (cs-record-iv-length state))
+	      (block-size (cs-block-size state))
+	      ;; padding_length octets of padding plus the padding_length
+	      ;; octet itself complete the last block
+	      (padding-length (- block-size 1
+				 (mod (+ content-length mac-length) block-size)))
+	      (record (make-array (+ iv-length content-length mac-length
+				     padding-length 1)
+				  :element-type 'octet)))
+	 ;; A fresh random IV, written into the record itself
+	 (replace record (get-random-octets iv-length))
+	 (replace record content :start1 iv-length :start2 start :end2 end)
+	 (replace record mac :start1 (+ iv-length content-length))
+	 (fill record padding-length
+	       :start (+ iv-length content-length mac-length))
+	 (encrypt session record)
+	 (send-record session content-type record)))
       (:stream
-       (let* ((content-length (- end start))
-	      (generic-stream-cipher
-		(make-array (+ content-length mac-key-length) :element-type 'octet)))
-	 (replace generic-stream-cipher content :start2 start :end2 end)
-	 (replace generic-stream-cipher (calculate-mac session content-type content)
-		  :start1 content-length)
-	 ;; Encrypt the block in-place
-	 (encrypt session generic-stream-cipher)
-	 ;; Send
-	 (send-record session content-type generic-stream-cipher))))))
+       (let ((record (make-array (+ content-length mac-length)
+				 :element-type 'octet)))
+	 (replace record content :start2 start :end2 end)
+	 (replace record mac :start1 content-length)
+	 (encrypt session record)
+	 (send-record session content-type record))))))
 
 (defgeneric send (session content-type payload))
 
 (defmethod send ((session session) content-type payload)
   "Fragment -> (optionally) Compress -> Apply MAC -> Encrypt -> Transmit"
-  (with-slots (role session-write-state handshake-messages
-	       cipher-type mac-key-length record-iv-length) session
+  (with-slots (session-write-state handshake-messages) session
     ;; Append to handshake messages for verified_data--except hello requests and finished messages
     (when (and (= content-type +handshake+)
 	       (/= (aref payload 0) +finished+)
@@ -397,29 +365,14 @@
       (setf handshake-messages
 	    (cat-vectors handshake-messages payload)))
     ;; Fragment and send
-    (let ((max-data-length
-	    (if (eql :encrypted session-write-state)
-		(case cipher-type
-		  (:block
-		      (- *max-fragment-length*
-			 (+ mac-key-length record-iv-length 9)))
-		  (:stream
-		   (- *max-fragment-length* mac-key-length)))
-		*max-fragment-length*))
-	  (data-length (length payload)))
-      (loop
-	for index from 0 by max-data-length
-	while (< index data-length)
-	do
-	   ;; Encrypt and transmit
-	   (if (eql :encrypted session-write-state)
-	       (encrypt-and-send session content-type payload
-				 :start index
-				 :end (min (+ index max-data-length)
-					   data-length))
-	       (send-record session content-type payload
-			    :start index :end (min (+ index max-data-length)
-						   data-length)))))))
+    (loop
+      with data-length = (length payload)
+      for index from 0 by +max-plaintext-length+
+      while (< index data-length)
+      for end = (min (+ index +max-plaintext-length+) data-length)
+      do (if (eql :encrypted session-write-state)
+	     (encrypt-and-send session content-type payload :start index :end end)
+	     (send-record session content-type payload :start index :end end)))))
 
 (defgeneric send-handshake (session handshake-type))
 
@@ -432,7 +385,9 @@
 (defmethod send-handshake ((session session) (handshake-type (eql :server-hello)))
   (let ((msg
 	  (fast-io:with-fast-output (msg)
-	    (with-slots (resumable version cipher-suite server-random) session
+	    (with-slots (resumable version cipher-suite server-random
+			 secure-renegotiation client-verify-data
+			 server-verify-data) session
 	      (setf server-random (make-array 32 :element-type 'octet))
 	      (setf (subseq server-random 0 4) (integer-to-octets (gmt-unix-time) 4))
 	      (setf (subseq server-random 4) (get-random-octets 28))
@@ -444,8 +399,16 @@
 	      (fast-io:fast-write-sequence cipher-suite msg)
 	      ;; No compression
 	      (fast-io:fast-write-byte 0 msg)
-	      ;; TODO: No extensions for now
-	      ))))
+	      ;; Extensions
+	      (when secure-renegotiation
+		(let ((extensions
+			(create-renegotiation-info
+			 (if (renegotiating-p session)
+			     (cat-vectors client-verify-data server-verify-data)
+			     (make-octet-vector :length 0)))))
+		  (fast-io:fast-write-sequence
+		   (integer-to-octets (length extensions) 2) msg)
+		  (fast-io:fast-write-sequence extensions msg)))))))
     (send
      session
      +handshake+
@@ -491,16 +454,7 @@
 (defparameter *certificate-request-msg*
   (let* ((client-certificate-types
 	   (make-octet-vector :initial-contents #(#x01 #x02 #x03 #x04)))
-	 (md5 #x01) (sha1 #x02) (sha224 #x03) (sha256 #x04) (sha384 #x05)
-	 (sha512 #x06) (rsa #x01) (dsa #x02) ;; (ecdsa #x03)
-	 (supported-algs
-	   (make-octet-vector
-	    :initial-contents
-	    (vector
-	     sha512 rsa sha384 rsa sha256 rsa sha224 rsa sha1 rsa md5 rsa
-	     sha512 dsa sha384 dsa sha256 dsa sha224 dsa sha1 dsa md5 dsa
-	     ;; sha512 ecdsa sha384 ecdsa sha256 ecdsa sha224 ecdsa sha1 ecdsa md5 ecdsa
-	     ))))
+	 (supported-algs (encode-signature-algorithms *signature-algorithms*)))
     (fast-io:with-fast-output (msg)
       ;; Handshake type
       (fast-io:fast-write-byte +certificate-request+ msg)
@@ -574,17 +528,23 @@
      msg)))
 
 (defmethod send-handshake ((session session) (handshake-type (eql :finished)))
-  (with-slots (role master-secret handshake-messages) session
-    (let ((label (if (eql role :client) "client finished" "server finished"))
-	  (msg (make-array 16 :element-type 'octet)))
+  (with-slots (role master-secret handshake-messages
+	       client-verify-data server-verify-data) session
+    (let* ((label (if (eql role :client) "client finished" "server finished"))
+	   (msg (make-array 16 :element-type 'octet))
+	   (verify-data (prf master-secret label
+			     (ironclad:digest-sequence :sha256 handshake-messages)
+			     12)))
       ;; Handshake type
       (setf (aref msg 0) +finished+)
       ;; Handshake length
       (replace msg (integer-to-octets 12 3) :start1 1)
       ;; Handshake contents
-      (replace msg
-	       (prf master-secret label
-		    (ironclad:digest-sequence :sha256 handshake-messages) 12) :start1 4)
+      (replace msg verify-data :start1 4)
+      ;; Kept for renegotiation_info (RFC 5746)
+      (if (eql role :client)
+	  (setf client-verify-data verify-data)
+	  (setf server-verify-data verify-data))
       ;; The server's finished will include this message
       (when (eql role :client)
         (setf handshake-messages
@@ -683,20 +643,27 @@
       (or (verify-signed-data session handshake-messages algorithm signature)
 	  (error 'exception
 		 :log "Signature verification failed in certificateVerify"
-		 :decrypt-error)))))
+		 :alert :decrypt-error)))))
 
 (defgeneric send-change-cipher-spec (session))
 
 (defmethod send-change-cipher-spec (session)
-  (with-slots (sequence-number-write session-write-state) session
+  (with-slots (sequence-number-write session-write-state
+	       write-state pending-write-state) session
+    (unless pending-write-state
+      (error "No pending write state to change to; call GEN-KEY-MATERIAL first"))
+    ;; Sent under the current write state, after which the pending one
+    ;; takes effect
     (send session +change-cipher-spec+
 	  (fast-io:octets-from #(1)))
-    (setf sequence-number-write 0)
-    (setf session-write-state :encrypted)))
+    (setf write-state pending-write-state
+	  pending-write-state nil
+	  sequence-number-write 0
+	  session-write-state :encrypted)))
 
 (defmethod send-handshake ((session session) (handshake-type (eql :client-hello)))
   (with-slots (version resumable client-random
-	       session-id ciphers peer-dns-name) session
+	       session-id ciphers peer-dns-name client-verify-data) session
     (let ((msg (fast-io:with-fast-output (out)
 		 (fast-io:fast-write-sequence version out)
 		 ;; struct {
@@ -725,6 +692,16 @@
 		 (let* ((extensions
 			  (fast-io:with-fast-output (ext)
 			    ;; Create extensions here
+			    ;; Secure renegotiation (RFC 5746)
+			    (fast-io:fast-write-sequence
+			     (create-renegotiation-info
+			      (if (renegotiating-p session)
+				  client-verify-data
+				  (make-octet-vector :length 0)))
+			     ext)
+			    ;; Signature algorithms we accept
+			    (fast-io:fast-write-sequence
+			     (create-signature-algorithms) ext)
 			    ;; SNI
 			    (when peer-dns-name
 			      (fast-io:fast-write-sequence
@@ -746,6 +723,11 @@
   (with-slots (server-random key-exchange-method authentication-method encryption-algorithm
 	       cipher-mode mac-algorithm block-size cipher-type mac-key-length
 	       enc-key-length record-iv-length) session
+    ;; Start afresh: this may be a renegotiation to a different suite
+    (setf key-exchange-method nil authentication-method nil
+	  encryption-algorithm nil cipher-mode nil cipher-type nil
+	  mac-algorithm nil block-size 0 mac-key-length 0
+	  enc-key-length 0 record-iv-length 0)
     (cond
       ;; Define the key exchange method
       ((find cipher-suite +rsa-key-exchange-suites+ :test #'equalp)
@@ -764,6 +746,9 @@
        (setf authentication-method :anon)))
     ;; Define the bulk encryption algorithm
     (cond
+      ((find cipher-suite +null-encryption-suites+ :test #'equalp)
+       (setf encryption-algorithm :null)
+       (setf cipher-type :stream))
       ((find cipher-suite +rc4-encryption-suites+ :test #'equalp)
        (setf encryption-algorithm :rc4)
        (setf enc-key-length 16)
@@ -811,13 +796,14 @@
 	do (return t))))
 
 (defmethod handle-handshake (buffer session (type (eql :client-hello)))
-  (with-slots (client-random resumable session-id cipher-suite hello-version) session
+  (with-slots (client-random resumable session-id cipher-suite hello-version
+	       secure-renegotiation client-verify-data extensions-data) session
     (with-specification-map ((version 2)
 			     (random 32)
 			     (session_id (0 32))
 			     (cipher-suites (2 65534))
 			     (compression-methods (1 255))
-			     (extensions 0 65535))
+			     (extensions (0 65535)))
       (subseq buffer 4)
       (error 'exception
 	     :log "Malformed ClientHello"
@@ -842,35 +828,33 @@
 	(setf session-id (subseq session_id 0)))
       ;; Ignore compression methods field
       compression-methods
-      
-      (when (plusp (length extensions))
-	(fast-io:with-fast-input
-	    (ext extensions)
-	  (handler-case
-	      (loop
-		for extension-type = (fast-io:readu16-be ext)
-		for extension-data-length = (fast-io:readu16-be ext)
-		for extension-data = (fast-io:make-octet-vector extension-data-length)
-		while (< (fast-io:buffer-position ext) (length extensions))
-		do
-		   (fast-io:fast-read-sequence extension-data ext)
-		   (case extension-type
-		     (13 (parse-extension session extension-data :signature-algorithms))
-		     (0 (parse-extension session extension-data :server-name))
-		     (1 (parse-extension session extension-data :max-fragment-length))
-		     (2 (parse-extension session extension-data :client-certificate-url))
-		     (3 (parse-extension session extension-data :trusted-ca-keys))
-		     (4 (parse-extension session extension-data :truncated-hmac))
-		     (5 (parse-extension session extension-data :status-request))
-		     (otherwise
-		      (format t "Unknown extension type")
-		      (error 'exception
-			     :log "Unknown extension type"
-			     :alert :illegal-parameter))))
-	    (end-of-file nil
-	      (error 'exception
-		     :log "Invalid encoding in ClientHello"
-		     :alert :decode-error))))))))
+      ;; Extensions: signature_algorithms and secure renegotiation
+      ;; (RFC 5746). Others are ignored for now.
+      (let* ((hello-extensions (parse-hello-extensions extensions))
+	     (signature-algorithms (assoc 13 hello-extensions))
+	     (ri (assoc +renegotiation-info+ hello-extensions))
+	     (scsv (loop for i from 0 to (- (length cipher-suites) 2) by 2
+			thereis (equalp (subseq cipher-suites i (+ 2 i))
+					+TLS_EMPTY_RENEGOTIATION_INFO_SCSV+))))
+	(flet ((fail (why)
+		 (error 'exception :log why :alert :handshake-failure)))
+	  (cond ((renegotiating-p session)
+		 (when scsv
+		   (fail "SCSV in a renegotiation ClientHello"))
+		 (unless (and ri (renegotiation-info-matches-p
+				  (cdr ri) client-verify-data))
+		   (fail "Client's renegotiation_info does not match the previous handshake")))
+		((or ri scsv)
+		 (when (and ri (not (renegotiation-info-matches-p
+				     (cdr ri) (make-octet-vector :length 0))))
+		   (fail "Non-empty renegotiation_info in an initial ClientHello"))
+		 (setf secure-renegotiation t))
+		(t
+		 (setf secure-renegotiation nil))))
+	(setf (supported-signature-algorithms extensions-data)
+	      (if signature-algorithms
+		  (parse-signature-algorithms-extension (cdr signature-algorithms))
+		  :default))))))
 
 (defmethod handle-handshake (buffer session (type (eql :server-key-exchange)))
   (with-slots (key-exchange-method authentication-method
@@ -924,7 +908,8 @@
 		  :alert :unexpected-message)))))
 
 (defmethod handle-handshake (buffer session (type (eql :finished)))
-  (with-slots (role master-secret handshake-messages state) session
+  (with-slots (role master-secret handshake-messages state
+	       client-verify-data server-verify-data) session
     (let* ((label (if (eql role :client) "server finished" "client finished"))
 	   (verify-data
 	     (prf master-secret label
@@ -933,6 +918,10 @@
 	(error 'exception
 	       :log "Invalid verify-data in finished message"
 	       :alert :decrypt-error))
+      ;; Kept for renegotiation_info (RFC 5746)
+      (if (eql role :client)
+	  (setf server-verify-data verify-data)
+	  (setf client-verify-data verify-data))
       ;; Success, connection is now open
       (setf state :open)
       ;; Servers append the client's finished to the handshake-messages
@@ -951,36 +940,17 @@
       (error 'exception
 	     :log "Malformed CertificateRequest message"
 	     :alert :decode-error)
+      ;; Unknown certificate types and signature algorithms are skipped
       (setf requested-cert-type
 	    (loop
 	      for i across certificate-types
-	      collecting
-	      (case i
-		(1 :rsa-sign) (2 :dss-sign) (3 :rsa-fixed-dh)
-		(4 :dss-fixed-dh) (64 :ecdsa-sign) (65 :rsa-fixed-ecdh)
-		(66 :ecds-fixed-ecdh)
-		(otherwise (error 'exception
-				  :log "Unknown/unsupported ClientCertificateType"
-				  :alert :illegal-parameter)))))
-      (unless (evenp (length supported-signature-algorithms))
-	(error 'exception
-	       :log "Invalid encoding in CertificateRequest message"
-	       :alert :decode-error))
+	      for type = (case i
+			   (1 :rsa-sign) (2 :dss-sign) (3 :rsa-fixed-dh)
+			   (4 :dss-fixed-dh) (64 :ecdsa-sign) (65 :rsa-fixed-ecdh)
+			   (66 :ecds-fixed-ecdh))
+	      when type collect type))
       (setf supported-sig-algos
-	    (loop for i from 0 to (1- (length supported-signature-algorithms)) by 2
-		  collecting
-		  (list
-		   (case (aref supported-signature-algorithms i)
-		     (1 :md5) (2 :sha1) (3 :sha224)
-		     (4 :sha256) (5 :sha384) (6 :sha512)
-		     (otherwise (error 'exception
-				       :log "Unknown/unsupported hash algorithm in SupportedSignatureAlgorithms in CertificateRequest"
-				       :alert :illegal-parameter)))
-		   (case (aref supported-signature-algorithms (1+ i))
-		     (1 :rsa) (2 :dsa) (3 :ecdsa)
-		     (otherwise (error 'exception
-				       :log "Unknown/unsupported signature algorithm in SupportedSignatureAlgorithms in CertificateRequest"
-				       :alert :illegal-parameter))))))
+	    (decode-signature-algorithms (or supported-signature-algorithms #())))
       (when certificate-authorities
 	;; TODO parse this field
 	(format t "~&Auth: ~S~%" certificate-authorities)))))
@@ -1126,7 +1096,8 @@
 ;; SHA256    HMAC-SHA256     32            32
 
 (defmethod handle-handshake (buffer session (type (eql :server-hello)))
-  (with-slots (server-random resumable session-id) session
+  (with-slots (server-random resumable session-id secure-renegotiation
+	       client-verify-data server-verify-data) session
     (with-specification-map ((version 2)
 			     (random 32)
 			     (session_id (0 32))
@@ -1141,7 +1112,29 @@
       (when resumable
 	(setf session-id (subseq session_id 0)))
       (parse-cipher-suite cipher-suite session)
-      ;; TODO: Parse extensions and compression fields
+      ;; Secure renegotiation (RFC 5746). Other extensions are ignored
+      ;; for now.
+      (let ((ri (assoc +renegotiation-info+
+		       (parse-hello-extensions extensions))))
+	(flet ((fail (why)
+		 (error 'exception :log why :alert :handshake-failure)))
+	  (cond ((renegotiating-p session)
+		 ;; We only renegotiate when secure renegotiation was agreed
+		 (unless (and ri (renegotiation-info-matches-p
+				  (cdr ri)
+				  (cat-vectors client-verify-data
+					       server-verify-data)))
+		   (fail "Server's renegotiation_info does not match the previous handshake")))
+		(ri
+		 (unless (renegotiation-info-matches-p
+			  (cdr ri) (make-octet-vector :length 0))
+		   (fail "Non-empty renegotiation_info in an initial ServerHello"))
+		 (setf secure-renegotiation t))
+		(*allow-legacy-server-connect*
+		 (setf secure-renegotiation nil))
+		(t
+		 (fail "Server does not support secure renegotiation (RFC 5746)")))))
+      ;; TODO: Parse compression field
       (values version compression-method extensions))))
 
 (defgeneric get-record (session))
@@ -1182,9 +1175,20 @@
 	    (+alert+
 	     (error 'tls-error :text (alert-record-to-text content)))
 	    (+change-cipher-spec+
-	     (with-slots (sequence-number-read session-read-state) session
-	       (setf session-read-state :encrypted)
-	       (setf sequence-number-read 0)))
+	     (with-slots (sequence-number-read session-read-state
+			  read-state pending-read-state) session
+	       (unless (equalp content #(1))
+		 (error 'exception
+			:log "Malformed ChangeCipherSpec"
+			:alert :decode-error))
+	       (unless pending-read-state
+		 (error 'exception
+			:log "ChangeCipherSpec received before keys were negotiated"
+			:alert :unexpected-message))
+	       (setf read-state pending-read-state
+		     pending-read-state nil
+		     session-read-state :encrypted
+		     sequence-number-read 0)))
 	    (otherwise
 	     (error 'exception
 		    :log "Unexpected record type, expected ChangeCiperSpec"
@@ -1299,7 +1303,8 @@
 
 (defun get-application-data (session eof-error-p eof-value)
   "Get application data, take care of renegotiation transparently"
-  (with-slots (role state handshake-messages) session
+  (with-slots (role state handshake-messages handshake-stage
+	       secure-renegotiation) session
     (tagbody
      try-again
        (if (eql state :closed)
@@ -1310,12 +1315,20 @@
 		     (+handshake+
 		      (cond ((and (= (aref content 0) +hello-request+)
 				  (eql role :client))
-			     (initiate-connection session)
+			     (if secure-renegotiation
+				 (initiate-connection session)
+				 ;; RFC 5746: don't renegotiate insecurely
+				 (send-alert session :warning :no-renegotiation))
 			     (go try-again))
 			    ((and (= (aref content 0) +client-hello+)
 				  (eql role :server))
-			     (setf content (get-handshake-message session content))
-			     (initiate-connection session :skip-hello t)
+			     (cond (secure-renegotiation
+				    (setf handshake-stage +client-hello+)
+				    (setf content (get-handshake-message session content))
+				    (initiate-connection session :skip-hello t))
+				   (t
+				    ;; RFC 5746: don't renegotiate insecurely
+				    (send-alert session :warning :no-renegotiation)))
 			     (go try-again))
 			    (t
 			     (error 'exception
@@ -1388,10 +1401,10 @@
 			     :algorithm-identifier))
 		      :dh)
 	   (send-handshake session :certificate-verify)))
-    ;; Send the changeCipherText
-    (send-change-cipher-spec session)
     ;; We have everything we need now to generate keying material
     (gen-key-material session)
+    ;; Send the changeCipherText
+    (send-change-cipher-spec session)
     ;; Send the session finished
     (send-handshake session :finished)
     ;; Get the remote ChangeCipherSpec
@@ -1448,10 +1461,10 @@
 	(setf handshake-stage +certificate-verify+)
 	(get-handshake-message session)))
     
-    ;; Get the remote ChangeCipherSpec
-    (get-change-cipher-spec session)
     ;; We have everything we need now to generate keying material
     (gen-key-material session)
+    ;; Get the remote ChangeCipherSpec
+    (get-change-cipher-spec session)
     ;; Get the finished message
     (setf handshake-stage +finished+)
     (get-handshake-message session)
