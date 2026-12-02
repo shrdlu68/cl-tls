@@ -9,6 +9,7 @@
 
   :depends-on ("babel" "ironclad" "alexandria"
 		       "cl-base64" "fast-io")
+  :in-order-to ((test-op (test-op "cl-tls/tests")))
   :serial t
   :components ((:static-file "README")
 	       (:static-file "LICENSE")
@@ -40,3 +41,18 @@
 				   (:file "crypto")
 				   (:file "extensions")
 				   (:file "tls")))))))
+
+(asdf:defsystem cl-tls/tests
+  :description "Tests for cl-tls. The interop suite needs the openssl command."
+  :depends-on ("cl-tls" "fiveam" "usocket" "bordeaux-threads")
+  :serial t
+  :components ((:module "tests"
+		:components ((:file "package")
+			     (:file "crypto")
+			     (:file "record-layer")
+			     (:file "handshake")
+			     (:file "x509")
+			     (:file "interop"))))
+  :perform (test-op (o c)
+	     (unless (uiop:symbol-call :cl-tls/tests :run-tests)
+	       (error "Some cl-tls tests failed"))))

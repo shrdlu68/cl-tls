@@ -1883,8 +1883,9 @@ one record"
 				include-ciphers exclude-ciphers force-reinitialize
 				authenticate-client-p require-authentication-p
 				dh-params)
-    "Initialize a TLS server session with the given arguments"
-    (cond ((and listener-shared-resources force-reinitialize)
+    "Initialize a TLS server session with the given arguments. Signals an
+error if the listener is already initialized, unless FORCE-REINITIALIZE."
+    (cond ((and listener-shared-resources (not force-reinitialize))
 	   (error "The listener is already initialized."))
 	  (t
 	   (setf listener-shared-resources
@@ -1895,6 +1896,7 @@ one record"
 		  :ca-certificates ca-certificates
 		  :authenticate-client-p authenticate-client-p
 		  :require-authentication-p require-authentication-p
+		  :include-ciphers include-ciphers
 		  :exclude-ciphers exclude-ciphers))))
     t))
 

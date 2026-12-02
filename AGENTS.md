@@ -1,0 +1,56 @@
+# AGENTS.md
+
+Guidance for coding agents (and people) working in this repository.
+
+## Overview
+
+CL-TLS is a prototype, pure Common Lisp implementation of TLS 1.2 (RFC 5246) plus the supporting standards it needs: ASN.1/DER, X.509 (with OCSP and path validation), PKCS #1/3/5/8, and PEM (RFC 7468). It supports RSA, DHE and ECDHE (X25519, P-256, P-384) key exchange with AES-CBC and AES-GCM; there is no ECDSA and no TLS 1.3 yet. Ironclad is the crypto backend.
+
+It was started as the basis of a network TLS fuzzer, and that is the direction of current work. Nobody uses it as a production TLS stack. The only Quicklisp dependents (latter-day-paypal, lisp-pay) use `cl-tls::parse-pem`, `x509-decode`, the internal `x509v3-certificate` → `tbs-certificate` → `subject-pki` slots, and `rsassa-pkcs1.5-verify`: keep those stable.
+
+The library only runs a TLS tunnel over an existing octet stream. It does not provide sockets, threads, gray streams, an event loop or compression. The one exception is outbound connections, such as reaching OCSP responders: users must specialize `request-stream-to-address` (`src/tls/transport.lisp`).
+
+## Building and testing
+
+With SBCL and Quicklisp, from the repository root, load the system or run the tests:
+
+```sh
+sbcl --non-interactive --load ~/quicklisp/setup.lisp \
+  --eval '(push (uiop:getcwd) asdf:*central-registry*)' \
+  --eval '(ql:quickload :cl-tls/tests)' \
+  --eval '(asdf:test-system :cl-tls)'
+```
+
+To run one suite or test, replace the last line with `--eval '(fiveam:run! :x509)'` (suites: `:crypto`, `:record-layer`, `:handshake`, `:x509`, `:interop`) or a test name such as `'cl-tls/tests::cross-signed-roots`.
+
+The tests (`tests/`, FiveAM, system `cl-tls/tests` in `cl-tls.asd`) are mostly offline. The `:interop` suite runs cl-tls in-process against `openssl s_server`/`s_client` subprocesses on random localhost ports at OpenSSL's default settings, and skips itself without the `openssl` command. It takes a few minutes; the rest take seconds.
+
+Certificates and keys in `tests/fixtures/` are a committed test PKI made by `tests/fixtures/generate.sh` (OpenSSL 3.4+), valid until about 2048. Rerun the script to add a case; each certificate's purpose is commented there.
+
+## Architecture
+
+`cl-tls.asd` is `:serial t`, so **the order of files in the .asd is the load order**. Everything is in one package, `:cl-tls` (nickname `:tls`). Exports are listed by hand in `src/package.lisp`. `src/DH/diffie-hellman.lisp` is **not** in the .asd and does not load.
+
+Layering, bottom to top:
+
+- `utils.lisp`: octet/integer conversion, `timing-independent-compare` (use it for MAC/secret comparisons), `with-specification-map` (decodes fixed-layout byte structures: a field spec `(name n)` is fixed-length, `(name (min max))` is length-prefixed; easy to get wrong), DNS wildcard matching.
+- `ASN.1/asn.1.lisp`: DER parse/serialize. Parsed values are `(type . value)` conses.
+- `pkcs/`: RSA primitives and PKCS#1 v1.5 signatures (pkcs1; `rsassa-pkcs1.5-verify` compares the whole expected encoding), DH (pkcs3), PBES2 (pkcs5), private keys (pkcs8).
+- `x509/`: certificate decoding (`x509-decode`), extensions, OCSP, and `validate` (path building from the peer's certificate to any trust anchor, CA and path length checks, then OCSP for each link).
+- `PEM/rfc7468.lisp`: PEM decoding.
+- `tls/`:
+  - `ciphersuites.lisp`: suite constants and group lists (`+ecdhe-key-exchange-suites+`, `+gcm-mode-ciphers+`, `+sha384-prf-suites+`, …). `parse-cipher-suite` in `tls.lisp` derives a suite's parameters from its membership in these lists, so a new suite must be added to every relevant list. `+preferred-suites+` sets the offer order.
+  - `crypto.lisp`: the PRF, `gen-key-material`, the `cipher-state` struct, ECDH helpers, and signature algorithm selection/verification for handshake messages.
+  - `extensions.lisp`: hello extension encoding and parsing (`parse-hello-extensions`, renegotiation_info, signature_algorithms, supported_groups).
+  - `tls.lisp`: the `session` classes, the record layer, the handshake state machine, and the public API at the bottom. Handshake messages are generic functions specialized with `eql` on keywords: `send-handshake` / `handle-handshake`. `initiate-connection` drives each role's flights.
+
+Record protection uses separate connection states (`read-state`, `write-state` and their `pending-` versions, each a `cipher-state`). `gen-key-material` fills the pending states, and they take effect only at ChangeCipherSpec: `send-change-cipher-spec` for writing, `get-change-cipher-spec` for reading. The session's own cipher slots (`encryption-algorithm`, `mac-key-length`, …) describe the suite being negotiated, not the one protecting records.
+
+Peer misbehavior should surface as a `tls::exception` with an `:alert` keyword (sent to the peer), never as a Lisp type error: the fuzzing goal depends on it. The record-layer tests check this for corrupted records.
+
+## Notes
+
+- Insecure suites (`:anon`, `:null`, `:rc4`, `:3des`) are excluded by default and only offered via `:include-ciphers`.
+- The README holds the only API documentation. Update it when public behavior changes.
+- `*debug-stream*` (top of `tls.lisp`) receives debug output; some code still prints to `*standard-output*`.
+- Known gaps: the handshake reassembly buffer in `reassemble-handshake-message` is shared by all sessions (not thread safe); OCSP failures are fatal; the default server DH parameters are a random prime with a random `g`, so pass `:dh-params`.
