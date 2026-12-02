@@ -136,6 +136,11 @@
 	+TLS_RSA_WITH_RC4_128_SHA+
 	+TLS_DH_anon_WITH_RC4_128_MD5+))
 
+(defparameter +null-encryption-suites+
+  (list +TLS_RSA_WITH_NULL_MD5+
+	+TLS_RSA_WITH_NULL_SHA+
+	+TLS_RSA_WITH_NULL_SHA256+))
+
 (defparameter +3des-encryption-suites+
   (list +TLS_RSA_WITH_3DES_EDE_CBC_SHA+
 	+TLS_DH_DSS_WITH_3DES_EDE_CBC_SHA+
@@ -312,8 +317,13 @@
 (defparameter *supported-cipher-suites*
   (remove-if
    (lambda (arg) (member arg
-			 (union +anon-authentication-suites+
-				+rc4-encryption-suites+) :test #'equal))
+			 ;; Insecure suites, only offered when explicitly
+			 ;; requested via :include-ciphers
+			 (append +anon-authentication-suites+
+				 +null-encryption-suites+
+				 +rc4-encryption-suites+
+				 +3des-encryption-suites+)
+			 :test #'equal))
    (append
     +rsa-key-exchange-suites+
     +dh-key-exchange-suites+

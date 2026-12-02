@@ -1492,6 +1492,7 @@
     (:rsa-auth +rsa-authentication-suites+)
     (:dsa +dss-authentication-suites+)
     (:anon +anon-authentication-suites+)
+    (:null +null-encryption-suites+)
     (:rc4 +rc4-encryption-suites+)
     (:3des +3des-encryption-suites+)
     (:aes128 +aes-128-ciphers+)
