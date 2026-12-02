@@ -53,6 +53,30 @@
 	 (unless (eql (first dsa-private-key) :integer)
 	   (error "Expected a DSA private key"))
 	 (setf (getf private-key-info :dsa-private-exponent) (second dsa-private-key))))
+      ;; ECPrivateKey ::= SEQUENCE {
+      ;;   version        INTEGER { ecPrivkeyVer1(1) },
+      ;;   privateKey     OCTET STRING,
+      ;;   parameters [0] ECParameters {{ NamedCurve }} OPTIONAL,
+      ;;   publicKey  [1] BIT STRING OPTIONAL }   (RFC 5915)
+      (:ecdsa
+       (multiple-value-bind (type contents) (parse-der ov)
+	 (unless (and (eql type :sequence)
+		      (<= 2 (length contents) 4)
+		      (asn-type-matches-p :integer (first contents))
+		      (asn-type-matches-p :octet-string (second contents)))
+	   (error "Invalid ECPrivateKey"))
+	 (setf (getf private-key-info :ec-private-key) (second (second contents)))
+	 (dolist (field (cddr contents))
+	   (case (first field)
+	     (0 (multiple-value-bind (type oid) (parse-der (second field))
+		  (when (eql type :oid)
+		    (setf (getf private-key-info :named-curve)
+			  (getf (cdr (parse-pka (list (list :oid '(1 2 840 10045 2 1))
+						      (list :oid oid))))
+				:named-curve)))))
+	     (1 (multiple-value-bind (type bits) (parse-der (second field))
+		  (when (eql type :bit-string)
+		    (setf (getf private-key-info :ec-point) (subseq bits 1)))))))))
       ;; DH --see PKCS#3
       (:dh
        (let ((dh-private-value (multiple-value-list
@@ -98,7 +122,11 @@
   "Load a PEM-encoded Private key; PEM-encoded keys should be just base64-encoded PKCS#8
 PrivateKeyInfo structures with a header and a footer. But they're sometimes not, instead being just the
 privateKey-RSAPrivateKey and DSAPrivateKey."
-  (let ((pem (first (parse-pem character-vector)))
+  (let ((pem (or (find-if (lambda (block) (search "PRIVATE KEY" (car block)))
+			  ;; Skip e.g. the EC PARAMETERS block OpenSSL may
+			  ;; write before an EC PRIVATE KEY
+			  (parse-pem character-vector))
+		 (error "No private key found")))
 	key)
     (cond
       ((equal (car pem) "RSA PRIVATE KEY")
@@ -122,6 +150,9 @@ privateKey-RSAPrivateKey and DSAPrivateKey."
 			   :dsa-g (second g)
 			   :dsa-x (second x)
 			   :dsa-y (second y))))))
+      ((equal (car pem) "EC PRIVATE KEY")
+       (setf key (append (list :private-key-algorithm :ecdsa)
+			 (parse-priv-key (cdr pem) :ecdsa))))
       ((or (equal (car pem) "PRIVATE KEY")
 	   (equal (car pem) "ENCRYPTED PRIVATE KEY"))
        (return-from load-pem-priv-key (load-der-priv-key (cdr pem)))))

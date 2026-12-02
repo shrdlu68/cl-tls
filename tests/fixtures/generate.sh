@@ -14,12 +14,24 @@ KUCA="keyUsage=critical,keyCertSign,cRLSign"
 LEAF="basicConstraints=CA:FALSE"
 SAN="subjectAltName=DNS:test.example"
 
-key() { [ -f "$1.key" ] || openssl genrsa -out "$1.key" 2048 2>/dev/null; }
+# key NAME: a new key unless NAME.key exists; KEYALG is rsa (the
+# default), p256, p384 or dsa
+key() {
+  [ -f "$1.key" ] && return
+  case "${KEYALG:-rsa}" in
+    rsa)  openssl genrsa -out "$1.key" 2048 2>/dev/null ;;
+    p256) openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1.key" ;;
+    p384) openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out "$1.key" ;;
+    dsa)  openssl genpkey -genparam -algorithm DSA -pkeyopt dsa_paramgen_bits:2048 \
+            -out "$WORK/dsaparam" 2>/dev/null
+          openssl genpkey -paramfile "$WORK/dsaparam" -out "$1.key" ;;
+  esac
+}
 
 # root NAME CN
 root() {
   key "$1"
-  openssl req -x509 -new -key "$1.key" -out "$1.pem" -days $DAYS -subj "/CN=$2" \
+  openssl req -x509 -new -key "$1.key" -out "$1.pem" -days $DAYS -subj "/CN=$2" ${DIGEST:--sha256} \
     -addext "$CA" -addext "$KUCA" -addext "subjectKeyIdentifier=hash"
 }
 
@@ -82,6 +94,33 @@ for i in 1 2 3 4 5 6 7 8; do
   issue "lookalike-$i" "Test Intermediate" root "$CA" "$KUCA"
 done
 
+# ECDSA: a P-384 root, a P-256 intermediate it signs with SHA-384, leaves
+KEYALG=p384 DIGEST=-sha384 root ec-root "EC Root"
+KEYALG=p256 DIGEST=-sha384 issue ec-int "EC Intermediate" ec-root "$CA" "$KUCA" \
+  "subjectKeyIdentifier=hash" "authorityKeyIdentifier=keyid"
+KEYALG=p256 issue ec-leaf test.example ec-int "$LEAF" "$SAN"
+# A P-256 key signing with SHA-384: the digest is truncated to 256 bits
+KEYALG=p256 DIGEST=-sha384 issue ec-leaf-sha384 test.example ec-int "$LEAF" "$SAN"
+# Mixed chains: an RSA key under the EC intermediate; EC keys under the RSA root
+issue rsa-leaf-under-ec test.example ec-int "$LEAF" "$SAN"
+KEYALG=p256 issue server-ecdsa localhost root "$LEAF" "subjectAltName=DNS:localhost,IP:127.0.0.1"
+KEYALG=p384 issue client-ecdsa "Test EC Client" root "$LEAF"
+
+# DSA
+KEYALG=dsa issue dsa-ca "DSA CA" root "$CA" "$KUCA"
+issue leaf-dsa-ca test.example dsa-ca "$LEAF" "$SAN"
+
+# A certificate whose OCSP responder cannot be reached
+issue leaf-ocsp test.example int "$LEAF" "$SAN" \
+  "authorityInfoAccess=OCSP;URI:http://127.0.0.1:9/"
+
+# DH parameters below the 2048-bit minimum
+openssl dhparam -out dh1024.pem 1024 2>/dev/null
+
+# The client's EC key in SEC1 form, after an EC PARAMETERS block
+{ openssl ecparam -name secp384r1; openssl ec -in client-ecdsa.key 2>/dev/null; } > "$WORK/key"
+mv "$WORK/key" client-ecdsa.key
+
 # leaf.pem with one bit of its signature flipped
 python3 - <<'PY'
 import base64, re
@@ -97,7 +136,43 @@ PY
 # The RFC 7919 ffdhe2048 group, for the DHE server tests
 openssl genpkey -genparam -algorithm DH -pkeyopt group:ffdhe2048 -out ffdhe2048.pem
 
+# ec-leaf.pem with a flipped signature bit, and with the signature
+# replaced by r = s = 0
+python3 - <<'PY'
+import base64, re
+def read(name):
+    lines = open(name).read().strip().splitlines()
+    return bytearray(base64.b64decode(''.join(lines[1:-1])))
+def write(name, der):
+    b64 = base64.b64encode(bytes(der)).decode()
+    open(name, 'w').write('-----BEGIN CERTIFICATE-----\n'
+                          + '\n'.join(re.findall('.{1,64}', b64))
+                          + '\n-----END CERTIFICATE-----\n')
+def der_length(n):
+    if n < 0x80: return bytes([n])
+    b = n.to_bytes((n.bit_length() + 7) // 8, 'big')
+    return bytes([0x80 | len(b)]) + b
+def tlv(der, i):
+    """(start of contents, end of element) for the element at i"""
+    n = der[i + 1]
+    if n < 0x80: return i + 2, i + 2 + n
+    k = n & 0x7f
+    length = int.from_bytes(der[i + 2:i + 2 + k], 'big')
+    return i + 2 + k, i + 2 + k + length
+der = read('ec-leaf.pem')
+bad = bytearray(der); bad[-5] ^= 1
+write('ec-leaf-bad-signature.pem', bad)
+start, _ = tlv(der, 0)
+_, tbs_end = tlv(der, start)
+_, alg_end = tlv(der, tbs_end)
+zero = bytes([0x03, 0x09, 0x00, 0x30, 0x06, 0x02, 0x01, 0x00, 0x02, 0x01, 0x00])
+body = bytes(der[start:alg_end]) + zero
+write('ec-leaf-zero-signature.pem', b'\x30' + der_length(len(body)) + body)
+PY
+
 # Only the keys used by the interop tests are kept
 for k in *.key; do
-  case "$k" in root.key|server.key|client.key) ;; *) rm -f "$k" ;; esac
+  case "$k" in root.key|server.key|client.key|server-ecdsa.key|client-ecdsa.key) ;;
+    *) rm -f "$k" ;;
+  esac
 done

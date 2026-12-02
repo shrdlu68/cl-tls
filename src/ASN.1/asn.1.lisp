@@ -418,8 +418,16 @@
   "Create an ASN structure"
   (case type
     (:integer
+     ;; DER: the shortest two's-complement form, so a non-negative
+     ;; integer whose top bit is set gets a leading zero octet, and zero
+     ;; is one zero octet
      (when (integerp obj)
-       (setf obj (integer-to-octets obj)))
+       (when (minusp obj)
+	 (error "Serializing negative integers is not supported"))
+       (let ((octets (integer-to-octets obj (max 1 (bytes-in-int obj)))))
+	 (setf obj (if (logbitp 7 (aref octets 0))
+		       (cat-vectors (make-octet-vector :length 1) octets)
+		       octets))))
      (setf type 2))
     (:sequence
      (setf type 16)

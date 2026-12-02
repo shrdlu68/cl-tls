@@ -175,7 +175,8 @@ value. An invalid public value is an illegal_parameter."
 ;; Signature algorithms (RFC 5246 7.4.1.4.1)
 
 (defparameter *signature-algorithms*
-  '((:sha256 :rsa) (:sha384 :rsa) (:sha512 :rsa) (:sha256 :dsa))
+  '((:sha256 :ecdsa) (:sha256 :rsa) (:sha384 :ecdsa) (:sha384 :rsa)
+    (:sha512 :ecdsa) (:sha512 :rsa) (:sha256 :dsa))
   "The (hash signature) pairs cl-tls offers to peers and accepts from them,
 in order of preference. SHA-1 and MD5 are excluded (RFC 9155).")
 
@@ -214,7 +215,8 @@ such as the RSA-PSS and EdDSA code points peers commonly include"
 	when algorithm collect algorithm))
 
 (defun choose-signature-algorithm (key-type peer-algorithms)
-  "The (hash signature) pair to sign with using a KEY-TYPE (:rsa or :dsa) key.
+  "The (hash signature) pair to sign with using a KEY-TYPE (:rsa, :dsa or
+:ecdsa) key.
 PEER-ALGORITHMS lists the pairs the peer accepts, in its order of
 preference, or is :DEFAULT if the peer did not say, in which case RFC 5246
 mandates SHA-1."
@@ -263,7 +265,9 @@ mandates SHA-1."
 		      (list (getf raw-signature :r) :integer)
 		      (list (getf raw-signature :s) :integer))))
 		  (:rsa
-		   (rsassa-pkcs1.5-sign priv-key data hash-algorithm)))))
+		   (rsassa-pkcs1.5-sign priv-key data hash-algorithm))
+		  (:ecdsa
+		   (ecdsa-sign priv-key (ironclad:digest-sequence hash-algorithm data))))))
 	  (fast-io:writeu16-be (length signature) out)
 	  (fast-io:fast-write-sequence signature out))))))
 
@@ -276,10 +280,11 @@ mandates SHA-1."
 	  (decode-signature-algorithm (aref algorithm 0) (aref algorithm 1))
 	(unless (and (member (list hash-alg signature-alg) *signature-algorithms*
 			     :test #'equal)
-		     (typep pub-key (ecase signature-alg
-				      (:rsa 'ironclad:rsa-public-key)
-				      (:dsa 'ironclad:dsa-public-key)
-				      (:ecdsa nil))))
+		     (if (eql signature-alg :ecdsa)
+			 (ecdsa-key-curve pub-key)
+			 (typep pub-key (ecase signature-alg
+					  (:rsa 'ironclad:rsa-public-key)
+					  (:dsa 'ironclad:dsa-public-key)))))
 	  (fail))
 	(ecase signature-alg
 	  (:dsa
@@ -293,9 +298,15 @@ mandates SHA-1."
 		 (fail))
 	       (destructuring-bind (r s) contents
 		 (ironclad:verify-signature
-		  pub-key digest (ironclad:make-signature :dsa :r (second r) :s (second s)))))))
+		  pub-key digest
+		  (ironclad:make-signature :dsa :r (second r) :s (second s)
+						:n-bits (integer-length
+							 (getf (ironclad:destructure-public-key pub-key)
+							       :q))))))))
 	  (:rsa
-	   (rsassa-pkcs1.5-verify pub-key data signature hash-alg)))))))
+	   (rsassa-pkcs1.5-verify pub-key data signature hash-alg))
+	  (:ecdsa
+	   (ecdsa-verify pub-key (ironclad:digest-sequence hash-alg data) signature)))))))
 
 (defun sign-dh-params (session params)
   (with-slots (client-random server-random) session

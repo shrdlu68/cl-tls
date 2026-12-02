@@ -5,6 +5,9 @@
 
 (setf ironclad:*prng* (crypto:make-prng :fortuna :seed :urandom))
 
+(defvar *debug-stream* *error-output*
+  "Where cl-tls writes diagnostic messages")
+
 (deftype octet ()
   '(unsigned-byte 8))
 

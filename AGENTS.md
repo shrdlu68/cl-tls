@@ -4,7 +4,7 @@ Guidance for coding agents (and people) working in this repository.
 
 ## Overview
 
-CL-TLS is a prototype, pure Common Lisp implementation of TLS 1.2 (RFC 5246) plus the supporting standards it needs: ASN.1/DER, X.509 (with OCSP and path validation), PKCS #1/3/5/8, and PEM (RFC 7468). It supports RSA, DHE and ECDHE (X25519, P-256, P-384) key exchange with AES-CBC and AES-GCM; there is no ECDSA and no TLS 1.3 yet. Ironclad is the crypto backend.
+CL-TLS is a prototype, pure Common Lisp implementation of TLS 1.2 (RFC 5246) plus the supporting standards it needs: ASN.1/DER, X.509 (with OCSP and path validation), PKCS #1/3/5/8, and PEM (RFC 7468). It supports RSA, DHE and ECDHE (X25519, P-256, P-384) key exchange, RSA, ECDSA (P-256, P-384) and DSA certificates, and AES-CBC and AES-GCM; there is no TLS 1.3 yet. Ironclad is the crypto backend.
 
 It was started as the basis of a network TLS fuzzer, and that is the direction of current work. Nobody uses it as a production TLS stack. The only Quicklisp dependents (latter-day-paypal, lisp-pay) use `cl-tls::parse-pem`, `x509-decode`, the internal `x509v3-certificate` → `tbs-certificate` → `subject-pki` slots, and `rsassa-pkcs1.5-verify`: keep those stable.
 
@@ -35,8 +35,9 @@ Layering, bottom to top:
 
 - `utils.lisp`: octet/integer conversion, `timing-independent-compare` (use it for MAC/secret comparisons), `with-specification-map` (decodes fixed-layout byte structures: a field spec `(name n)` is fixed-length, `(name (min max))` is length-prefixed; easy to get wrong), DNS wildcard matching.
 - `ASN.1/asn.1.lisp`: DER parse/serialize. Parsed values are `(type . value)` conses.
-- `pkcs/`: RSA primitives and PKCS#1 v1.5 signatures (pkcs1; `rsassa-pkcs1.5-verify` compares the whole expected encoding), DH (pkcs3), PBES2 (pkcs5), private keys (pkcs8).
-- `x509/`: certificate decoding (`x509-decode`), extensions, OCSP, and `validate` (path building from the peer's certificate to any trust anchor, CA and path length checks, then OCSP for each link).
+- `ecc/ecdsa.lisp`: ECDSA sign/verify over Ironclad with DER signatures. Ironclad's EC code is compiled with safety 0 and checks little, so validate lengths, points and ranges before calling it (see `make-ecdsa-public-key`, `ecdsa-verify`).
+- `pkcs/`: RSA primitives and PKCS#1 v1.5 signatures (pkcs1; `rsassa-pkcs1.5-verify` compares the whole expected encoding; signatures are padded to the modulus length), DH with the RFC 7919 default group and peer-value checks (pkcs3), PBES2 (pkcs5), private keys including EC (pkcs8).
+- `x509/`: certificate decoding (`x509-decode`), extensions, OCSP, and `validate` (path building from the peer's certificate to any trust anchor, CA and path length checks, then OCSP for each link under `*revocation-checking*`). `verify-signed-data-with-key` is the one signature check for certificates and OCSP responses.
 - `PEM/rfc7468.lisp`: PEM decoding.
 - `tls/`:
   - `ciphersuites.lisp`: suite constants and group lists (`+ecdhe-key-exchange-suites+`, `+gcm-mode-ciphers+`, `+sha384-prf-suites+`, …). `parse-cipher-suite` in `tls.lisp` derives a suite's parameters from its membership in these lists, so a new suite must be added to every relevant list. `+preferred-suites+` sets the offer order.
@@ -54,4 +55,5 @@ Peer misbehavior should surface as a `tls::exception` with an `:alert` keyword (
 - The README holds the only API documentation. Update it when public behavior changes.
 - `*debug-stream*` (top of `tls.lisp`) receives debug output; some code still prints to `*standard-output*`.
 - Session state is per session, so separate sessions can run in separate threads; one session must not be used from two threads at once. Listener configuration (`initialize-listener`) is global.
-- Known gaps: OCSP failures are fatal; the default server DH parameters are a random prime with a random `g`, so pass `:dh-params`.
+- Ironclad 0.58 API quirks: `make-signature :dsa` needs `:n-bits`; RSA `decrypt-message` needs `:n-bits` to keep leading zero octets.
+- `asn-serialize` writes DER; `parse-der` is lenient (integers are read as unsigned).

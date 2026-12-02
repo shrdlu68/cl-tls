@@ -291,6 +291,9 @@
          (unless (eql (first dsa-public-key) :integer)
            (error 'x509-decoding-error :text "Expected a DSA public key; DSAPublicKey ::= INTEGER -- public key, Y"))
          (setf (getf pub-key :dsa-public-key) (second dsa-public-key))))
+      ;; ECPoint ::= OCTET STRING, the BIT STRING's contents (RFC 5480)
+      (:ecdsa
+       (setf (getf pub-key :ec-point) (subseq ov 1)))
       ;; DH
       (:dh
        (let ((dh-public-value (multiple-value-list
@@ -341,13 +344,13 @@
        (values :ecdsa :sha1))
       ;; ECDSA with sha256
       ((equal oid '(1 2 840 10045 4 3 2))
-       (values :ecdsa :sha384))
+       (values :ecdsa :sha256))
       ;; ECDSA with sha384
       ((equal oid '(1 2 840 10045 4 3 3))
        (values :ecdsa :sha384))
       ;; ECDSA with sha512
       ((equal oid '(1 2 840 10045 4 3 4))
-       (values :ecdsa :sha384))
+       (values :ecdsa :sha512))
       (t
        (error 'x509-decoding-error
               :text
@@ -616,52 +619,73 @@
   "Digests accepted in certificate signatures. MD2, MD5 and SHA-1 are not,
 being open to collision attacks.")
 
+(defun verify-signed-data-with-key (subject-pki data signature
+				   signature-algorithm digest-algorithm)
+  "True if SIGNATURE is a valid SIGNATURE-ALGORITHM signature over the
+DIGEST-ALGORITHM digest of DATA by the key in SUBJECT-PKI (a certificate's
+parsed subjectPublicKeyInfo). As in X.509 and OCSP: PKCS#1 v1.5 for RSA, a
+DER-encoded (r, s) for DSA and ECDSA. Never signals: malformed or
+unsupported signatures and keys simply fail to verify."
+  (let ((key-algorithm (car (getf subject-pki :algorithm-identifier)))
+	(key-parameters (cdr (getf subject-pki :algorithm-identifier)))
+	(key (getf subject-pki :subject-public-key)))
+    (and
+     (eql key-algorithm signature-algorithm)
+     (handler-case
+	 (ecase signature-algorithm
+	   (:rsa
+	    ;; Compare against the exact expected encoding (no lenient
+	    ;; parsing of the decrypted block)
+	    (rsassa-pkcs1.5-verify
+	     (ironclad:make-public-key :rsa :n (getf key :modulus)
+					    :e (getf key :public-exponent))
+	     data signature digest-algorithm))
+	   (:dsa
+	    (multiple-value-bind (asn-type dss-sig-value) (parse-der signature)
+	      (and (eql asn-type :sequence)
+		   (= (length dss-sig-value) 2)
+		   (every (lambda (arg) (asn-type-matches-p :integer arg)) dss-sig-value)
+		   (destructuring-bind (r s) dss-sig-value
+		     (ironclad:verify-signature
+		      (ironclad:make-public-key :dsa
+						:p (getf key-parameters :dsa-p)
+						:q (getf key-parameters :dsa-q)
+						:g (getf key-parameters :dsa-g)
+						:y (getf key :dsa-public-key))
+		      (ironclad:digest-sequence digest-algorithm data)
+		      (ironclad:make-signature :dsa :r (second r) :s (second s)
+						    :n-bits (integer-length
+							     (getf key-parameters :dsa-q))))))))
+	   (:ecdsa
+	    (let ((public-key (make-ecdsa-public-key (getf key-parameters :named-curve)
+						     (getf key :ec-point))))
+	      (and public-key
+		   (ecdsa-verify public-key
+				 (ironclad:digest-sequence digest-algorithm data)
+				 signature)))))
+       (error () nil)))))
+
+(defparameter *certificate-signature-digests* '(:sha224 :sha256 :sha384 :sha512)
+  "Digests accepted in certificate and OCSP signatures. MD2, MD5 and SHA-1
+are not, being open to collision attacks.")
+
 (defun verify-signature (subject issuer)
-  "True if ISSUER's key verifies the signature on SUBJECT. Never signals:
-malformed or unsupported signatures and keys simply fail to verify."
+  "True if ISSUER's key verifies the signature on SUBJECT. Never signals."
   (with-slots ((subject-signature signature)
 	       (subject-signature-algorithm signature-algorithm)) subject
-    (with-slots ((issuer-tbs-certificate tbs-certificate)) issuer
-      (destructuring-bind (signature-algorithm . digest-algorithm)
-	  subject-signature-algorithm
-	(let (;; The BIT STRING contents, without its unused-bits octet
-	      (signature (subseq subject-signature 1))
-	      (issuer-pk (getf (subject-pki issuer-tbs-certificate)
-			       :subject-public-key)))
-	  (and
-	   ;; The signed and unsigned copies of the algorithm must agree
-	   ;; (RFC 5280 4.1.1.2)
-	   (equal (signature (tbs-certificate subject)) subject-signature-algorithm)
-	   (member digest-algorithm *certificate-signature-digests*)
-	   (handler-case
-	       (case signature-algorithm
-		 (:rsa
-		  ;; Compare against the exact expected encoding (no
-		  ;; lenient parsing of the decrypted block)
-		  (rsassa-pkcs1.5-verify
-		   (ironclad:make-public-key :rsa
-					     :n (getf issuer-pk :modulus)
-					     :e (getf issuer-pk :public-exponent))
-		   (get-raw-tbs subject) signature digest-algorithm))
-		 (:dsa
-		  (multiple-value-bind (asn-type dss-sig-value) (parse-der signature)
-		    (and (eql asn-type :sequence)
-			 (= (length dss-sig-value) 2)
-			 (every (lambda (arg) (asn-type-matches-p :integer arg))
-				dss-sig-value)
-			 (destructuring-bind (r s) dss-sig-value
-			   (ironclad:verify-signature
-			    (ironclad:make-public-key :dsa
-						      :p (getf issuer-pk :dsa-p)
-						      :q (getf issuer-pk :dsa-q)
-						      :g (getf issuer-pk :dsa-g)
-						      :y (getf issuer-pk :dsa-public-key))
-			    (ironclad:digest-sequence digest-algorithm
-						      (get-raw-tbs subject))
-			    (ironclad:make-signature :dsa :r (second r) :s (second s)))))))
-		 ;; ECDSA, RSA-PSS etc. are not supported yet
-		 (otherwise nil))
-	     (error () nil))))))))
+    (destructuring-bind (signature-algorithm . digest-algorithm)
+	subject-signature-algorithm
+      (and
+       ;; The signed and unsigned copies of the algorithm must agree
+       ;; (RFC 5280 4.1.1.2)
+       (equal (signature (tbs-certificate subject)) subject-signature-algorithm)
+       (member digest-algorithm *certificate-signature-digests*)
+       (verify-signed-data-with-key
+	(subject-pki (tbs-certificate issuer))
+	(get-raw-tbs subject)
+	;; The BIT STRING contents, without its unused-bits octet
+	(subseq subject-signature 1)
+	signature-algorithm digest-algorithm)))))
 
 (defun time-valid-p (cert)
   (let* ((validity (validity (tbs-certificate cert)))

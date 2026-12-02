@@ -12,8 +12,8 @@
 (test default-cipher-suites
   "The default offer starts with ECDHE-GCM and contains no insecure suites"
   (let ((offered (offered-suites)))
-    (is (equalp (octets #xC0 #x2F) (first offered)))
-    (is (equalp (octets #xC0 #x30) (second offered)))
+    (is (equalp (list (octets #xC0 #x2B) (octets #xC0 #x2F) (octets #xC0 #x2C) (octets #xC0 #x30))
+		(subseq offered 0 4)))
     (dolist (insecure (append tls::+anon-authentication-suites+ tls::+null-encryption-suites+
 			      tls::+rc4-encryption-suites+ tls::+3des-encryption-suites+))
       (is (not (member insecure offered :test #'equalp))

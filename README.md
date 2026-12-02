@@ -41,12 +41,11 @@ I also intend to fully document the internals of CL-TLS.
 
 So far:
 * You can initiate sessions and exchange data through a TLS tunnel
-  either as a server or a client, for RSA, DSA, Diffie-Hellman and
-  ECDHE (X25519, P-256, P-384) cipher suites, with AES-CBC or AES-GCM.
-  There is no support for ECDSA suites yet.
-* Certificate path validation works for 
-  certificates signed using RSA or DSA. As above, no support 
-  for ECDSA signature verification yet.
+  either as a server or a client, with RSA, DHE or ECDHE (X25519,
+  P-256, P-384) key exchange, RSA, ECDSA (P-256, P-384) or DSA
+  certificates, and AES-CBC or AES-GCM.
+* Certificate path validation works for certificates signed using
+  RSA, ECDSA or DSA, with revocation checking through OCSP.
 * Support for PEM-encoded certificate chains.
 * Support for most features of the TLS 1.2 spec such as
   fragmentation and session renegotiation.
@@ -184,8 +183,8 @@ request-tunnel (&key certificate private-key ca-certificates
 			      
 		:output-stream An octet output stream
 
-		:private-key A (DER/PEM-encoded) private key
-			     (currently only DSA, RSA and DH private keys are supported)
+		:private-key A (DER/PEM-encoded) private key: RSA, ECDSA (P-256
+			     or P-384, PKCS#8 or SEC1 "EC PRIVATE KEY"), DSA or DH
 			     If the private key is encrypted, you will be prompted for
 			     the passphrase
 			     
@@ -231,8 +230,17 @@ request-tunnel (&key certificate private-key ca-certificates
 				 the other certificates the peer sent, in any order.
 				 Issuers must be CAs (basicConstraints, keyUsage) and
 				 respect path length constraints. Certificates signed
-				 with MD5 or SHA-1, or with ECDSA or RSA-PSS (not yet
+				 with MD5 or SHA-1, or with RSA-PSS or EdDSA (not yet
 				 supported), are not accepted.
+
+				 Revocation is checked with OCSP, as set by
+				 cl-tls:*revocation-checking*: :soft-fail (the
+				 default) rejects certificates reported revoked
+				 and accepts those whose status cannot be
+				 determined, as browsers do; :hard-fail rejects
+				 those too; NIL disables checking. OCSP needs
+				 request-stream-to-address to be specialized
+				 (see below).
 
 		
 		:include-ciphers A list of symbols of cipher suites to add to the
@@ -245,7 +253,7 @@ request-tunnel (&key certificate private-key ca-certificates
 				 :rsa-auth (RSA authentication)
 				 :dh (static dh) :dhe (ephemeral dh)
 				 :ecdhe (ephemeral elliptic-curve dh)
-				 :dsa :anon (no authentication-vulnerable to MITM attacks!)
+				 :dsa :ecdsa :anon (no authentication-vulnerable to MITM attacks!)
 				 :null (no encryption!) :rc4 (broken and prohibited)
 				 :3des (broken and prohibited)
 				 :aes128 :aes256 :cbc (cipher block chaining mode)
@@ -280,6 +288,9 @@ request-tunnel (&key certificate private-key ca-certificates
 		:secp384r1. By default, ECDHE and AES-GCM cipher suites are
 		preferred.
 
+		DHE parameters from a server must use a prime of at least
+		cl-tls:*min-dh-prime-bits* (2048) bits.
+
 		cl-tls:*signature-algorithms* lists the (hash signature) pairs,
 		such as (:sha256 :rsa), that cl-tls offers to peers and accepts
 		from them, in order of preference. SHA-1 and MD5 are not included
@@ -302,6 +313,9 @@ initialize-listener (&key certificate private-key ca-certificates
 				       (an appropriate) certificate. This option defaults
 				       to nil
 				       
+		:dh-params A file of PEM-encoded DH parameters for DHE suites. By
+			   default, the RFC 7919 ffdhe2048 group is used.
+
 		:require-authentication-p When true, the server will be asked for a
 					  certificate, and the connection will
 					  fail if the client fails to provide a certificate.

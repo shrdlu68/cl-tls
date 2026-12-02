@@ -19,6 +19,8 @@
 			 (:file "utils")
 			 (:module "ASN.1"
 			  :components ((:file "asn.1")))
+			 (:module "ecc"
+			  :components ((:file "ecdsa")))
 			 (:module "pkcs"
 			  :components ((:file "pkcs1")
 				       (:file "pkcs3")

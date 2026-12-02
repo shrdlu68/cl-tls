@@ -77,3 +77,68 @@ construction: 4-octet implicit IV + 8-octet explicit nonce"
 	      "~A: not an uncompressed point" curve)
 	  (is (eql :illegal-parameter (try (subseq b-public 0 33))) "~A: truncated" curve)
 	  (is (eql :illegal-parameter (try (octets))) "~A: empty" curve))))))
+
+(test ecdsa
+  "Signatures verify only for their own digest, and r and s must lie in
+[1, n-1]"
+  (dolist (curve '(:secp256r1 :secp384r1))
+    (multiple-value-bind (private-key public-key) (ironclad:generate-key-pair curve)
+      (let* ((digest (ironclad:digest-sequence :sha256 (octets 1 2 3)))
+	     (other (ironclad:digest-sequence :sha256 (octets 1 2 4)))
+	     (signature (tls::ecdsa-sign private-key digest))
+	     (n (tls::ecdsa-curve-order curve)))
+	(flet ((signature (r s)
+		 (tls::create-asn-sequence (list r :integer) (list s :integer))))
+	  (is-true (tls::ecdsa-verify public-key digest signature) "~A" curve)
+	  (is-false (tls::ecdsa-verify public-key other signature) "~A: other digest" curve)
+	  (loop for (r s) in (list (list 0 0) (list 0 1) (list 1 0) (list n 1) (list 1 n))
+		do (is-false (tls::ecdsa-verify public-key other (signature r s))
+			     "~A: r = ~A, s = ~A accepted" curve
+			     (if (eql r n) "n" r) (if (eql s n) "n" s)))
+	  (is-false (tls::ecdsa-verify public-key digest (random-octets 72)) "~A: garbage" curve))))))
+
+(test dh-parameters
+  "Parameters and public values received from a peer (RFC 7457 2.9)"
+  (let* ((ffdhe tls::+ffdhe2048+)
+	 (p (tls::prime-modulus ffdhe)))
+    (is (eq ffdhe (tls::generate-dh-params)) "The default group is ffdhe2048")
+    (is (eql :ok (outcome (lambda () (tls::check-dh-params p 2)))))
+    (is (eql :illegal-parameter (outcome (lambda () (tls::check-dh-params p 1)))))
+    (is (eql :illegal-parameter (outcome (lambda () (tls::check-dh-params p (1- p))))))
+    (is (eql :illegal-parameter (outcome (lambda () (tls::check-dh-params (+ p 2) 2))))
+	"Composite modulus")
+    (let ((small (second (first (second (multiple-value-list
+					 (tls::parse-der
+					  (cdr (first (tls::parse-pem
+						       (tls::get-contents (fixture "dh1024.pem"))))))))))))
+      (is (eql :insufficient-security (outcome (lambda () (tls::check-dh-params small 2))))
+	  "1024-bit prime"))
+    (dolist (y (list 0 1 (1- p) p))
+      (is (eql :illegal-parameter (outcome (lambda () (tls::check-dh-public-value ffdhe y))))
+	  "Public value ~A accepted" (cond ((eql y (1- p)) "p - 1") ((eql y p) "p") (t y))))
+    (is (eql :ok (outcome (lambda () (tls::check-dh-public-value ffdhe 2)))))))
+
+(test der-integers
+  "DER INTEGERs are the shortest two's-complement encoding"
+  (loop for (n expected) in '((0 (2 1 0)) (1 (2 1 1)) (127 (2 1 127)) (128 (2 2 0 128))
+			      (255 (2 2 0 255)) (256 (2 2 1 0)) (32768 (2 3 0 128 0)))
+	do (is (equalp (octets expected) (tls::asn-serialize n :integer)) "~D" n))
+  (is (= (expt 2 255) (nth-value 1 (tls::parse-der (tls::asn-serialize (expt 2 255) :integer))))))
+
+(test rsa-signature-length
+  "RSA signatures are as long as the modulus even when they begin with zero
+octets (about 1 in 256 does): peers reject shorter ones"
+  (let* ((key (tls::get-private-key (fixture "server.key")))
+	 (public-key (let ((n (getf (ironclad:destructure-private-key key) :n)))
+		       (ironclad:make-public-key :rsa :n n :e 65537)))
+	 (k (ceiling (integer-length (getf (ironclad:destructure-private-key key) :n)) 8))
+	 ;; Find a message whose signature starts with a zero octet
+	 (message (loop for i from 0
+			for message = (tls::integer-to-octets i 4)
+			when (zerop (aref (tls::rsassa-pkcs1.5-sign key message :sha256) 0))
+			  return message
+			when (> i 5000) return nil)))
+    (when (is-true message "No signature with a leading zero octet found")
+      (let ((signature (tls::rsassa-pkcs1.5-sign key message :sha256)))
+	(is (= k (length signature)))
+	(is-true (tls::rsassa-pkcs1.5-verify public-key message signature :sha256))))))

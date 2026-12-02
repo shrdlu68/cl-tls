@@ -68,10 +68,12 @@
 	(fast-io:fast-write-sequence TT out)))))
 
 (defun rsassa-pkcs1.5-sign (priv-key msg hash-algorithm)
-  (let* ((e (getf (ironclad:destructure-private-key priv-key) :n))
-	 (k (ceiling (integer-length e) 8))
+  "The RSASSA-PKCS1-v1_5 signature of MSG: always k octets, the length of
+the modulus (RFC 8017 8.2.1), including any leading zero octets"
+  (let* ((n (getf (ironclad:destructure-private-key priv-key) :n))
+	 (k (ceiling (integer-length n) 8))
 	 (EM (emsa-pkcs1-v1.5-encode msg k hash-algorithm)))
-    (ironclad:decrypt-message priv-key EM)))
+    (ironclad:decrypt-message priv-key EM :n-bits (* 8 k))))
 
 (defun rsassa-pkcs1.5-verify (pub-key msg signature hash-algorithm)
   (let* ((e (getf (ironclad:destructure-public-key pub-key) :n))

@@ -2,7 +2,6 @@
 
 (defparameter *version* 1)
 (defparameter *log-level* 1)
-(defparameter *debug-stream* *error-output*)
 
 (defconstant +change-cipher-spec+ 20)
 (defconstant +alert+ 21)
@@ -529,7 +528,8 @@ one record"
 
 (defparameter *certificate-request-msg*
   (let* ((client-certificate-types
-	   (make-octet-vector :initial-contents #(#x01 #x02 #x03 #x04)))
+	   ;; rsa_sign dss_sign rsa_fixed_dh dss_fixed_dh ecdsa_sign
+	   (make-octet-vector :initial-contents #(#x01 #x02 #x03 #x04 #x40)))
 	 (supported-algs (encode-signature-algorithms *signature-algorithms*)))
     (fast-io:with-fast-output (msg)
       ;; Handshake type
@@ -595,8 +595,7 @@ one record"
 		       (eql authentication-method :dh))
 		  (fast-io:fast-write-sequence server-dh-params out))
 		 ((and (member key-exchange-method '(:dhe :ecdhe))
-		       (or (eql authentication-method :rsa)
-			   (eql authentication-method :dsa)))
+		       (member authentication-method '(:rsa :dsa :ecdsa)))
 		  (fast-io:fast-write-sequence server-dh-params out)
 		  (fast-io:fast-write-sequence
 		   (sign-dh-params session server-dh-params) out))))))
@@ -726,13 +725,20 @@ one record"
 		     :alert :handshake-failure))
 	  )
 	 ((> (length buffer) 2)
-	  (setf pre-master-secret
-		(integer-to-octets
-		 (compute-shared-secret
-		  dh-params (or (and (eql key-exchange-method :dh)
-				     priv-key)
-				dhe-private-key)
-		  (octets-to-integer buffer :start 2)))))
+	  ;; ClientDiffieHellmanPublic: dh_Yc<1..2^16-1>
+	  (unless (= (octets-to-integer buffer :start 0 :end 2) (- (length buffer) 2))
+	    (error 'exception
+		   :log "Malformed ClientKeyExchange message"
+		   :alert :decode-error))
+	  (let ((y (octets-to-integer buffer :start 2)))
+	    (check-dh-public-value dh-params y)
+	    (setf pre-master-secret
+		  (integer-to-octets
+		   (compute-shared-secret
+		    dh-params (or (and (eql key-exchange-method :dh)
+				       priv-key)
+				  dhe-private-key)
+		    y)))))
 	 (t
 	  (error 'exception
 		 :log "Malformed ClientKeyExchange message"
@@ -859,7 +865,9 @@ one record"
       ((find cipher-suite +dss-authentication-suites+ :test #'equalp)
        (setf authentication-method :dsa))
       ((find cipher-suite +anon-authentication-suites+ :test #'equalp)
-       (setf authentication-method :anon)))
+       (setf authentication-method :anon))
+      ((find cipher-suite +ecdsa-authentication-suites+ :test #'equalp)
+       (setf authentication-method :ecdsa)))
     ;; Define the bulk encryption algorithm
     (cond
       ((find cipher-suite +null-encryption-suites+ :test #'equalp)
@@ -1068,11 +1076,12 @@ one record"
 	       (error 'exception
 		      :log "Signature verification of ServerDHParams failed"
 		      :alert :decrypt-error))
-	     (setf dh-params (generate-dh-params
-			      :p (octets-to-integer dh_p)
-			      :g (octets-to-integer dh_g)))
+	     (let ((p (octets-to-integer dh_p))
+		   (g (octets-to-integer dh_g)))
+	       (check-dh-params p g)
+	       (setf dh-params (generate-dh-params :p p :g g)))
 	     (setf dh-Y (octets-to-integer dh_Ys))
-	     (finish-output)))
+	     (check-dh-public-value dh-params dh-Y)))
 	  (t
 	   (error 'exception
 		  :log "Unexpected handshake message: serverKeyExchange"
@@ -1199,24 +1208,44 @@ one record"
 	   (subject-pki (subject-pki certificate))
 	   (subject-pk-algorithm (getf subject-pki :algorithm-identifier))
 	   (subject-pk (getf subject-pki :subject-public-key)))
-      (with-slots (key-exchange-method
+      (with-slots (role key-exchange-method
 		   authentication-method remote-certificate-type
 		   dh-params dh-Y pub-key
 		   peer-ip-addresses peer-dns-name) session
 	;; Verify the right kind of certificate was sent
 	(setf remote-certificate-type (first subject-pk-algorithm))
+	;; A server's certificate must suit the negotiated suite: an RSA,
+	;; DSA or ECDSA key for those signature methods (static DH suites
+	;; use a DH certificate)
+	(when (and (eql role :client)
+		   (member authentication-method '(:rsa :dsa :ecdsa))
+		   (not (eql key-exchange-method :dh))
+		   (not (eql remote-certificate-type authentication-method)))
+	  (error 'exception
+		 :log (format nil "Server sent a ~A certificate for a ~A cipher suite"
+			      remote-certificate-type authentication-method)
+		 :alert :unsupported-certificate))
 	(case remote-certificate-type
 	  (:rsa
 	   (setf pub-key
 		 (ironclad:make-public-key :rsa :n (getf subject-pk :modulus)
 						:e (getf subject-pk :public-exponent))))
 	  (:dsa
+	   ;; Domain parameters are in the AlgorithmIdentifier
+	   (let ((parameters (cdr subject-pk-algorithm)))
+	     (setf pub-key
+		   (ironclad:make-public-key :dsa
+					     :p (getf parameters :dsa-p)
+					     :q (getf parameters :dsa-q)
+					     :g (getf parameters :dsa-g)
+					     :y (getf subject-pk :dsa-public-key)))))
+	  (:ecdsa
 	   (setf pub-key
-		 (ironclad:make-public-key :dsa
-					   :p (getf subject-pk :dsa-p)
-					   :q (getf subject-pk :dsa-q)
-					   :g (getf subject-pk :dsa-g)
-					   :y (getf subject-pk :dsa-public-key))))
+		 (or (make-ecdsa-public-key (getf (cdr subject-pk-algorithm) :named-curve)
+					    (getf subject-pk :ec-point))
+		     (error 'exception
+			    :log "Unsupported curve or invalid point in the certificate's EC key"
+			    :alert :unsupported-certificate))))
 	  (:dh
 	   ;; TODO support for parameter l (prime-length)
 	   (setf dh-params (generate-dh-params :p (getf subject-pk :dh-P)
@@ -1517,7 +1546,7 @@ already read, if any."
     
     ;; Get the Server Key Exchange message if DHE_DSS DHE_RSA or DH_anon
     (when (or (and (member key-exchange-method '(:dhe :ecdhe))
-		   (find authentication-method '(:dsa :rsa)))
+		   (find authentication-method '(:dsa :rsa :ecdsa)))
 	      (and (eql key-exchange-method :dh)
 		   (eql authentication-method :anon)))
       (setf handshake-stage +server-key-exchange+)
@@ -1575,7 +1604,7 @@ already read, if any."
     (send-handshake session :certificate)
     ;; Send the Server Key Echange for DHE_DSS, DHE_RSA, and DH_anon
     (when (or (and (member key-exchange-method '(:dhe :ecdhe))
-		   (find authentication-method '(:dsa :rsa)))
+		   (find authentication-method '(:dsa :rsa :ecdsa)))
 	      (and (eql key-exchange-method :dh)
 		   (eql authentication-method :anon)))
       (send-handshake session :server-key-exchange))
@@ -1624,18 +1653,34 @@ already read, if any."
        (ironclad:make-private-key :rsa :d (getf private-key-info :private-exponent)
 				       :n (getf private-key-info :modulus)))
       (:dsa
-       (ironclad:make-private-key :dsa
-				  :p (getf private-key-info :dsa-p)
-				  :q (getf private-key-info :dsa-q)
-				  :g (getf private-key-info :dsa-g)
-				  :x (getf private-key-info :dsa-x)))
+       ;; Domain parameters are in the AlgorithmIdentifier for PKCS#8,
+       ;; inline for the traditional DSA PRIVATE KEY format
+       (let ((parameters (getf private-key-info :private-key-parameters)))
+	 (flet ((field (name)
+		  (or (getf private-key-info name) (getf parameters name))))
+	   (ironclad:make-private-key :dsa
+				      :p (field :dsa-p)
+				      :q (field :dsa-q)
+				      :g (field :dsa-g)
+				      :x (or (getf private-key-info :dsa-x)
+					     (getf private-key-info :dsa-private-exponent))))))
+      (:ecdsa
+       (make-ecdsa-private-key
+	(or (getf private-key-info :named-curve)
+	    (getf (getf private-key-info :private-key-parameters) :named-curve))
+	(getf private-key-info :ec-private-key)
+	(getf private-key-info :ec-point)))
       (:dh
-       (getf private-key-info :dh-X)))))
+       (getf private-key-info :dh-X))
+      (otherwise
+       (error "Unsupported private key type in ~A" path)))))
 
 (defun dhparams-from-key-file (path)
+  "The DH parameters of a DH private key file, NIL for other key types"
   (let ((pki (load-priv-key (get-contents path))))
-    (generate-dh-params :p (getf pki :dh-P)
-			:g (getf pki :dh-G))))
+    (and (getf pki :dh-P) (getf pki :dh-G)
+	 (generate-dh-params :p (getf pki :dh-P)
+			     :g (getf pki :dh-G)))))
 
 (defun symbol-to-suite-list (sym)
   (case sym
@@ -1645,6 +1690,7 @@ already read, if any."
     (:ecdhe +ecdhe-key-exchange-suites+)
     (:rsa-auth +rsa-authentication-suites+)
     (:dsa +dss-authentication-suites+)
+    (:ecdsa +ecdsa-authentication-suites+)
     (:anon +anon-authentication-suites+)
     (:null +null-encryption-suites+)
     (:rc4 +rc4-encryption-suites+)
@@ -1666,9 +1712,9 @@ already read, if any."
     (setf exclude (append exclude
 			  (case authentication-method
 			    (:dsa
-			     (list :rsa-auth #|:ecdsa|#))
+			     (list :rsa-auth :ecdsa))
 			    (:rsa-auth
-			     (list :dsa #|:ecdsa|#))
+			     (list :dsa :ecdsa))
 			    (:ecdsa
 			     (list :rsa-auth :dsa))))))
   (let* ((add-suites

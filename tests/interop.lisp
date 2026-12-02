@@ -18,10 +18,16 @@
    (zerop (nth-value 2 (uiop:run-program '("openssl" "version")
 					 :ignore-error-status t)))))
 
-(defvar *port* (+ 20000 (random 20000 (make-random-state t))))
+
+(defparameter *server-certificate* "server"
+  "Fixture name of the certificate and key the server uses, cl-tls or
+OpenSSL")
 
 (defun next-port ()
-  (incf *port*))
+  "A free localhost port, chosen by the operating system"
+  (let ((socket (usocket:socket-listen "127.0.0.1" 0)))
+    (prog1 (usocket:get-local-port socket)
+      (usocket:socket-close socket))))
 
 ;;; OpenSSL subprocesses
 
@@ -140,7 +146,8 @@ signalled, or :TIMEOUT. Keeps a stuck peer from hanging the tests."
 
 (defun s-server-arguments (port &rest more)
   (list "s_server" "-accept" port "-tls1_2" "-naccept" 1
-	"-cert" (fixture "server.pem") "-key" (fixture "server.key")
+	"-cert" (fixture (format nil "~A.pem" *server-certificate*))
+	"-key" (fixture (format nil "~A.key" *server-certificate*))
 	more))
 
 (defun read-string (reader)
@@ -176,12 +183,14 @@ send *MESSAGE-SIZE* octets, then receive a line"
 ;;; cl-tls as the server
 
 (defun initialize-test-listener (&rest options)
+  "Initialize the cl-tls listener with *SERVER-CERTIFICATE*. OPTIONS take
+precedence over the defaults here."
   (apply #'tls:initialize-listener
-	 :certificate (fixture "server.pem")
-	 :private-key (fixture "server.key")
-	 :dh-params (fixture "ffdhe2048.pem")
-	 :force-reinitialize t
-	 options))
+	 (append options
+		 (list :certificate (fixture (format nil "~A.pem" *server-certificate*))
+		       :private-key (fixture (format nil "~A.key" *server-certificate*))
+		       :dh-params (fixture "ffdhe2048.pem")
+		       :force-reinitialize t))))
 
 (defun start-echo-server (port)
   "Accept one connection on PORT in a new thread and echo every record back,
@@ -211,10 +220,10 @@ returns :CLOSED, or the condition that ended the connection."
   (list "s_client" "-connect" (format nil "127.0.0.1:~D" port) "-tls1_2"
 	"-CAfile" (fixture "root.pem") "-verify_return_error" more))
 
-(defun server-exchange (&key cipher groups expected-key)
+(defun server-exchange (&key cipher groups expected-key listener-options)
   "s_client against the cl-tls server, restricted to CIPHER and GROUPS if
 given: *MESSAGE-SIZE* octets echoed back"
-  (initialize-test-listener)
+  (apply #'initialize-test-listener listener-options)
   (let* ((port (next-port))
 	 (server (start-echo-server port)))
     (with-openssl (client (s-client-arguments port
@@ -224,7 +233,8 @@ given: *MESSAGE-SIZE* octets echoed back"
 		     "~A ~@[~A ~]: handshake failed: ~A"
 		     cipher groups (openssl-output-so-far client))
 	(when cipher
-	  (is-true (wait-for client (containing (format nil "Cipher is ~A" cipher)))))
+	  (is-true (wait-for client (containing (format nil "Cipher is ~A" cipher)))
+		   "~A not negotiated: ~A" cipher (openssl-output-so-far client)))
 	(when expected-key
 	  (is-true (wait-for client (containing (format nil "Peer Temp Key: ~A" expected-key)))
 		   "Expected key exchange ~A" expected-key))
@@ -393,3 +403,74 @@ given: *MESSAGE-SIZE* octets echoed back"
 	  for i from 0
 	  do (let ((result (funcall server)))
 	       (is (eql :closed result) "Server ~D: ~S" i result)))))
+
+;;; ECDSA certificates
+
+(defparameter *ecdsa-suites*
+  '("ECDHE-ECDSA-AES128-GCM-SHA256" "ECDHE-ECDSA-AES256-GCM-SHA384"
+    "ECDHE-ECDSA-AES128-SHA256" "ECDHE-ECDSA-AES256-SHA384"
+    "ECDHE-ECDSA-AES128-SHA" "ECDHE-ECDSA-AES256-SHA"))
+
+(def-interop-test client-ecdsa-suites
+  "cl-tls client, s_server with a P-256 certificate"
+  (let ((*server-certificate* "server-ecdsa"))
+    (client-exchange)
+    (dolist (cipher *ecdsa-suites*)
+      (client-exchange :cipher cipher))))
+
+(def-interop-test server-ecdsa-suites
+  "cl-tls server with a P-256 certificate"
+  (let ((*server-certificate* "server-ecdsa"))
+    (server-exchange :expected-key "X25519")
+    (dolist (cipher *ecdsa-suites*)
+      (server-exchange :cipher cipher))))
+
+(def-interop-test ecdsa-client-certificates
+  "A P-384 client certificate (key in SEC1 form), both ways"
+  (let ((port (next-port)))
+    (with-openssl (server (s-server-arguments port "-Verify" 1 "-verify_return_error"
+					      "-CAfile" (fixture "root.pem")))
+      (when (is-true (wait-for server (containing "ACCEPT")))
+	(multiple-value-bind (reader writer closer socket)
+	    (connect port :certificate (fixture "client-ecdsa.pem")
+			  :private-key (fixture "client-ecdsa.key"))
+	  (unwind-protect
+	       (when (is-true reader)
+		 (funcall writer (babel:string-to-octets (format nil "authenticated~%")))
+		 (is-true (wait-for server (containing "subject=CN=Test EC Client")))
+		 (is-true (wait-for server (containing "authenticated")))
+		 (funcall closer))
+	    (usocket:socket-close socket))))))
+  (initialize-test-listener :ca-certificates (fixture "root.pem")
+			    :require-authentication-p t)
+  (let* ((port (next-port))
+	 (server (start-echo-server port)))
+    (with-openssl (client (s-client-arguments port "-cert" (fixture "client-ecdsa.pem")
+					      "-key" (fixture "client-ecdsa.key")))
+      (when (is-true (wait-for client (containing "Verify return code: 0 (ok)")))
+	(send-line client "authenticated")
+	(is-true (wait-for client (containing "echo:authenticated")))))
+    (is (eql :closed (funcall server)))))
+
+;;; Diffie-Hellman groups
+
+(def-interop-test client-rejects-small-dh-group
+  "A server offering a 1024-bit DH group is refused (insufficient_security)"
+  (let ((port (next-port)))
+    (with-openssl (server (s-server-arguments port "-dhparam" (fixture "dh1024.pem")
+					      "-cipher" "DHE-RSA-AES128-GCM-SHA256:@SECLEVEL=0"))
+      (when (is-true (wait-for server (containing "ACCEPT")))
+	(multiple-value-bind (reader writer closer socket) (connect port)
+	  (declare (ignore writer closer))
+	  (unwind-protect
+	       (progn
+		 (is-false reader "Handshake with a 1024-bit group succeeded")
+		 (is-true (wait-for server (containing "insufficient security"))
+			  "No insufficient_security alert: ~A" (openssl-output-so-far server)))
+	    (usocket:socket-close socket)))))))
+
+(def-interop-test server-default-dh-group
+  "Without :dh-params, the cl-tls server uses the 2048-bit ffdhe2048 group"
+  (server-exchange :cipher "DHE-RSA-AES128-GCM-SHA256"
+		   :expected-key "DH, 2048 bits"
+		   :listener-options (list :dh-params nil)))

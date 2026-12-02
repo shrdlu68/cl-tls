@@ -71,53 +71,14 @@
 
 (defun verify-ocsp-signature (signing-certificate response-data
 			      signature signature-algorithm)
-  (let* ((tbs (tbs-certificate signing-certificate))
-	 (pki (subject-pki tbs))
-	 (pk-algorithm (car (getf pki :algorithm-identifier)))
-	 (pk (getf pki :subject-public-key)))
-    (multiple-value-bind (signature-alg hash-alg)
-	(parse-signature-algorithm signature-algorithm)
-      (unless (eql signature-alg pk-algorithm)
-	(return-from verify-ocsp-signature nil))
-      (let* ((verification-digest (ironclad:digest-sequence hash-alg
-							    response-data)))
-	(case signature-alg
-	  (:rsa
-	   (let ((pub-key (ironclad:make-public-key :rsa
-						    :n (getf pk :modulus)
-						    :e (getf pk :public-exponent))))
-	     (setf signature (rsa-encrypt signature pub-key))
-	     (unless (= (aref signature 1) 1)
-	       (return-from verify-ocsp-signature nil))
-	     (setf signature (subseq signature (1+ (position 0 signature :start 1))))
-	     (multiple-value-bind (asn-type digest-info) (ocsp-catch-asn-error
-							  (parse-der signature))
-	       (unless (and (eql asn-type :sequence)
-			    (= (length digest-info) 2))
-		 (return-from verify-ocsp-signature nil))
-	       (destructuring-bind (digest-algorithm digest) digest-info
-		 (declare (ignorable digest-algorithm))
-		 (unless (eql (first digest) :octet-string)
-		   (return-from verify-ocsp-signature nil))
-		 (setf digest (second digest))
-		 (timing-independent-compare verification-digest digest)))))
-	  (:dsa
-	   (let ((pub-key
-		   (ironclad:make-public-key :dsa
-					     :p (getf pk :dsa-p)
-					     :q (getf pk :dsa-q)
-					     :g (getf pk :dsa-g)
-					     :y (getf pk :dsa-public-key))))
-	     (multiple-value-bind (asn-type dss-sig-value) (ocsp-catch-asn-error
-							    (parse-der signature))
-	       (unless (and (eql asn-type :sequence)
-			    (= (length dss-sig-value) 2))
-		 (return-from verify-ocsp-signature nil))
-	       (unless (every (lambda (arg)
-				(asn-type-matches-p :integer arg)) dss-sig-value))
-	       (destructuring-bind (r s) dss-sig-value
-		 (setf signature (ironclad:make-signature :dsa :r (second r) :s (second s)))
-		 (ironclad:verify-signature pub-key verification-digest signature))))))))))
+  (handler-case
+      (multiple-value-bind (signature-alg hash-alg)
+	  (parse-signature-algorithm signature-algorithm)
+	(and (member hash-alg *certificate-signature-digests*)
+	     (verify-signed-data-with-key
+	      (subject-pki (tbs-certificate signing-certificate))
+	      response-data signature signature-alg hash-alg)))
+    (x509-decoding-error () nil)))
 
 (defun parse-response-data (data serial)
   (flet ((fail ()
@@ -194,9 +155,7 @@
 	  (unless (asn-type-matches-p :generalized-time this-update)
 	    (fail))
 	  (setf this-update (asn-time-to-universal-time (second this-update)))
-	  ;; Ensure the response was signed sufficiently recently (12 hours)
 	  (setf produced-at (asn-time-to-universal-time (second produced-at)))
-	  (unless (< (- (get-universal-time) produced-at) (* 12 60 60)))
 	  ;; Check that thisUpdate is in the past
 	  (unless (<= this-update (get-universal-time))
 	    (error 'ocsp-error :log "OCSP thisUpdate is in the future"))
@@ -210,6 +169,10 @@
 	    (setf next-update (asn-time-to-universal-time (second next-update)))
 	    (unless (> next-update (get-universal-time))
 	      (error 'ocsp-error :log "OCSP NextUpdate is in the past")))
+	  ;; Without a nextUpdate, require a response produced recently
+	  (unless (or next-update
+		      (< (- (get-universal-time) produced-at) (* 12 60 60)))
+	    (error 'ocsp-error :log "Stale OCSP response"))
 	  ;; (format t "~&Single extensions: ~S~%" single-extensions)
 	  (case (first cert-status)
 	    (0 :good)

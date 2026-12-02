@@ -26,26 +26,36 @@
 	 (subject-public-key (second subject-pki-indices)))
     (subseq cert (1+ (second subject-public-key)) (third subject-public-key))))
 
+(defparameter *revocation-checking* :soft-fail
+  "How OCSP is used to check that certificates have not been revoked:
+:SOFT-FAIL (the default) rejects a certificate reported revoked and accepts
+one whose status cannot be determined: the responder fails or is
+unreachable, its response is invalid, or it does not know the certificate.
+This is what browsers do. :HARD-FAIL rejects those too. NIL disables the
+check. Certificates without an OCSP responder URL are accepted in every
+case. OCSP requests need REQUEST-STREAM-TO-ADDRESS to be specialized.")
+
 (defun check-certificate-status (session subject issuer)
-  "Check certificate status via OCSP.
-   If the OCSP request is successful and the status os good, return true.
-   Return false in every other case"
-  (with-slots ((subject-tbs-certificate tbs-certificate)) subject
-    (with-slots ((subject-extensions extensions)) subject-tbs-certificate
-      (let* ((ocsp-status
-	       (and 
-		(getf (authority-information-access subject-extensions) :ocsp)
-		;; Certificate has an ocsp url
-		(handler-case
-		    (check-ocsp subject issuer)
-		  (ocsp-error (err)
-		    (format
-		     t
-		     "Error encountered while checking the certificate status. Details: ~A"
-		     (log-info err))
-		    :error)))))
-	(or (null ocsp-status)
-	    (eql ocsp-status :good))))))
+  "True unless revocation checking (*REVOCATION-CHECKING*) rejects SUBJECT"
+  (declare (ignore session))
+  (let ((ocsp-url (getf (authority-information-access
+			 (extensions (tbs-certificate subject)))
+			:ocsp)))
+    (or (null *revocation-checking*)
+	(null ocsp-url)
+	(let ((status (handler-case (check-ocsp subject issuer)
+			(error (e)
+			  (format *debug-stream*
+				  "~&OCSP check failed (~A): ~A~%"
+				  ocsp-url
+				  (if (typep e 'ocsp-error) (log-info e) e))
+			  :error))))
+	  (case status
+	    (:good t)
+	    (:revoked
+	     (format *debug-stream* "~&Certificate revoked (OCSP: ~A)~%" ocsp-url)
+	     nil)
+	    (otherwise (eql *revocation-checking* :soft-fail)))))))
 
 (defparameter *max-signature-checks* 100
   "Most certificate signatures checked while building one certification
