@@ -25,9 +25,11 @@
 	 (replace output (ironclad:hmac-digest hmac) :start1 output-offset))
     output))
 
-(defun prf (secret label seed output-length)
+(defun prf (secret label seed output-length &optional (digest-algorithm :sha256))
+  "The TLS 1.2 PRF. DIGEST-ALGORITHM is SHA-256 unless the cipher suite
+specifies otherwise."
   (p-hash secret (cat-vectors (ironclad:ascii-string-to-byte-array label) seed)
-	  output-length))
+	  output-length digest-algorithm))
 
 ;; master_secret = PRF(pre_master_secret, "master secret",
 ;; 				       ClientHello.random + ServerHello.random)
@@ -49,6 +51,7 @@
   (mac-length 0)
   (key nil)
   (mac-key nil)
+  (fixed-iv nil)			;Implicit part of the AEAD nonce
   (cipher-object nil))			;Stream cipher state (RC4)
 
 (defun gen-key-material (session)
@@ -59,19 +62,21 @@ ChangeCipherSpec is sent (write) or received (read)."
 	       enc-key-length role record-iv-length client-write-mac-key
 	       server-write-mac-key client-write-key server-write-key
 	       client-write-iv server-write-iv cipher-type encryption-algorithm
-	       cipher-mode block-size mac-algorithm
+	       cipher-mode block-size mac-algorithm prf-algorithm fixed-iv-length
 	       pending-read-state pending-write-state)
       session
     (setf master-secret
 	  (prf pre-master-secret "master secret"
-	       (cat-vectors client-random server-random) 48))
+	       (cat-vectors client-random server-random) 48 prf-algorithm))
     ;; Spec recommends this
     (fill pre-master-secret #x0)
     (setf pre-master-secret nil)
-    (let ((key-block (prf master-secret "key expansion"
-			  (cat-vectors server-random client-random)
-			  (* 2 (+ mac-key-length enc-key-length record-iv-length))))
-	  (key-offset 0))
+    (let* ((iv-length (if (eql cipher-type :aead) fixed-iv-length record-iv-length))
+	   (key-block (prf master-secret "key expansion"
+			   (cat-vectors server-random client-random)
+			   (* 2 (+ mac-key-length enc-key-length iv-length))
+			   prf-algorithm))
+	   (key-offset 0))
       (setf client-write-mac-key (subseq key-block key-offset mac-key-length))
       (incf key-offset mac-key-length)
       (setf server-write-mac-key (subseq key-block key-offset (+ key-offset mac-key-length)))
@@ -80,13 +85,13 @@ ChangeCipherSpec is sent (write) or received (read)."
       (incf key-offset enc-key-length)
       (setf server-write-key (subseq key-block key-offset (+ key-offset enc-key-length)))
       (incf key-offset enc-key-length)
-      (when (eql cipher-type :block)
+      (when (member cipher-type '(:block :aead))
 	(setf client-write-iv
-	      (subseq key-block key-offset (+ key-offset record-iv-length)))
-	(incf key-offset record-iv-length)
+	      (subseq key-block key-offset (+ key-offset iv-length)))
+	(incf key-offset iv-length)
 	(setf server-write-iv
-	      (subseq key-block key-offset (+ key-offset record-iv-length)))))
-    (flet ((make-state (key mac-key)
+	      (subseq key-block key-offset (+ key-offset iv-length)))))
+    (flet ((make-state (key mac-key iv)
 	     (make-cipher-state
 	      :encryption-algorithm encryption-algorithm
 	      :cipher-mode cipher-mode
@@ -97,15 +102,75 @@ ChangeCipherSpec is sent (write) or received (read)."
 	      :mac-length mac-key-length
 	      :key key
 	      :mac-key mac-key
+	      :fixed-iv (and (eql cipher-type :aead) iv)
 	      ;; Stream ciphers such as RC4 keep state across records
 	      :cipher-object (when (eql encryption-algorithm :rc4)
 			       (ironclad:make-cipher :arcfour :key key
 							      :mode :stream)))))
-      (let ((client (make-state client-write-key client-write-mac-key))
-	    (server (make-state server-write-key server-write-mac-key)))
+      (let ((client (make-state client-write-key client-write-mac-key client-write-iv))
+	    (server (make-state server-write-key server-write-mac-key server-write-iv)))
 	(if (eql role :client)
 	    (setf pending-write-state client pending-read-state server)
 	    (setf pending-write-state server pending-read-state client))))))
+
+;; Elliptic curve Diffie-Hellman (RFC 8422)
+
+(defparameter *named-curves* '(:x25519 :secp256r1 :secp384r1)
+  "The named groups cl-tls offers and accepts for ECDHE, in order of
+preference")
+
+(defun named-curve-code (curve)
+  (ecase curve (:secp256r1 23) (:secp384r1 24) (:x25519 29)))
+
+(defun decode-named-curve (code)
+  "The keyword for a NamedCurve code, NIL if unsupported"
+  (case code (23 :secp256r1) (24 :secp384r1) (29 :x25519)))
+
+(defun ecdh-point-length (curve)
+  "Length of a public value: an X25519 u-coordinate, or an uncompressed
+NIST curve point (#x04 || x || y)"
+  (ecase curve (:x25519 32) (:secp256r1 65) (:secp384r1 97)))
+
+(defun ecdh-generate-key-pair (curve)
+  "Return an ephemeral private key and its encoded public value"
+  (multiple-value-bind (private-key public-key)
+      (ironclad:generate-key-pair (if (eql curve :x25519) :curve25519 curve))
+    (values private-key
+	    (getf (ironclad:destructure-public-key public-key) :y))))
+
+(defun ecdh-shared-secret (curve private-key peer-public-value)
+  "The premaster secret from our PRIVATE-KEY and the peer's encoded public
+value. An invalid public value is an illegal_parameter."
+  (flet ((invalid ()
+	   (error 'exception
+		  :log "Invalid ECDH public value"
+		  :alert :illegal-parameter)))
+    ;; Ironclad does not check lengths, so do that first
+    (unless (= (length peer-public-value) (ecdh-point-length curve))
+      (invalid))
+    (let ((peer-public-value
+	    (coerce peer-public-value '(simple-array (unsigned-byte 8) (*)))))
+      (ecase curve
+	(:x25519
+	 (let ((shared (ironclad:diffie-hellman
+			private-key
+			(ironclad:make-public-key :curve25519 :y peer-public-value))))
+	   ;; A low-order point yields all zeros (RFC 7748 6.1)
+	   (when (every #'zerop shared)
+	     (invalid))
+	   shared))
+	((:secp256r1 :secp384r1)
+	 ;; Only uncompressed points (RFC 8422 5.1.2). Ironclad checks
+	 ;; that the point is on the curve.
+	 (unless (= (aref peer-public-value 0) 4)
+	   (invalid))
+	 (let ((shared (handler-case
+			   (ironclad:diffie-hellman
+			    private-key
+			    (ironclad:make-public-key curve :y peer-public-value))
+			 (ironclad:invalid-curve-point () (invalid)))))
+	   ;; The premaster secret is the x-coordinate (RFC 8422 5.10)
+	   (subseq shared 1 (1+ (floor (length shared) 2)))))))))
 
 ;; Signature algorithms (RFC 5246 7.4.1.4.1)
 

@@ -41,8 +41,9 @@ I also intend to fully document the internals of CL-TLS.
 
 So far:
 * You can initiate sessions and exchange data through a TLS tunnel
-  either as a server or a client, for RSA, DSA, and Diffie-Hellman 
-  cipher suites. There is no support for ECDSA suites yet.
+  either as a server or a client, for RSA, DSA, Diffie-Hellman and
+  ECDHE (X25519, P-256, P-384) cipher suites, with AES-CBC or AES-GCM.
+  There is no support for ECDSA suites yet.
 * Certificate path validation works for 
   certificates signed using RSA or DSA. As above, no support 
   for ECDSA signature verification yet.
@@ -224,11 +225,13 @@ request-tunnel (&key certificate private-key ca-certificates
 				 :rsa-ke (RSA key exchange)
 				 :rsa-auth (RSA authentication)
 				 :dh (static dh) :dhe (ephemeral dh)
+				 :ecdhe (ephemeral elliptic-curve dh)
 				 :dsa :anon (no authentication-vulnerable to MITM attacks!)
 				 :null (no encryption!) :rc4 (broken and prohibited)
 				 :3des (broken and prohibited)
 				 :aes128 :aes256 :cbc (cipher block chaining mode)
-				 :md5 :sha1 :sha256
+				 :gcm (AES-GCM, an AEAD mode)
+				 :md5 :sha1 :sha256 :sha384
 				 
 		:exclude-ciphers A list of symbols of cipher suites to exclude
 				 from the default cipher list.
@@ -252,6 +255,11 @@ request-tunnel (&key certificate private-key ca-certificates
 		the handshake is aborted if the server does not support it. Bind
 		cl-tls:*allow-legacy-server-connect* to true to connect to such
 		servers anyway (renegotiation with them is still refused).
+
+		cl-tls:*named-curves* lists the curves offered and accepted for
+		ECDHE, in order of preference: :x25519, :secp256r1 and
+		:secp384r1. By default, ECDHE and AES-GCM cipher suites are
+		preferred.
 
 		cl-tls:*signature-algorithms* lists the (hash signature) pairs,
 		such as (:sha256 :rsa), that cl-tls offers to peers and accepts

@@ -108,6 +108,34 @@ RENEGOTIATED-CONNECTION"
 	   :alert :decode-error))
   (decode-signature-algorithms (subseq extension-data 2)))
 
+(defun create-supported-groups ()
+  "A supported_groups extension listing *named-curves*"
+  (let ((groups (make-octet-vector :length (* 2 (length *named-curves*)))))
+    (loop for curve in *named-curves*
+	  for i from 0 by 2
+	  do (replace groups (integer-to-octets (named-curve-code curve) 2) :start1 i))
+    (pack-extension :supported-groups
+		    (cat-vectors (integer-to-octets (length groups) 2) groups))))
+
+(defun create-ec-point-formats ()
+  "An ec_point_formats extension: uncompressed points only"
+  (pack-extension :ec-point-formats (make-octet-vector :initial-contents '(1 0))))
+
+(defun parse-supported-groups-extension (extension-data)
+  "The named curves we support from a supported_groups extension, in the
+peer's order"
+  (unless (and (>= (length extension-data) 2)
+	       (= (octets-to-integer extension-data :start 0 :end 2)
+		  (- (length extension-data) 2))
+	       (evenp (length extension-data)))
+    (error 'exception
+	   :log "Bad supported_groups extension"
+	   :alert :decode-error))
+  (loop for i from 2 below (length extension-data) by 2
+	for curve = (decode-named-curve
+		     (octets-to-integer extension-data :start i :end (+ i 2)))
+	when (and curve (member curve *named-curves*)) collect curve))
+
 (defun create-signature-algorithms ()
   "A signature_algorithms extension listing *signature-algorithms*"
   (let ((algorithms (encode-signature-algorithms *signature-algorithms*)))
@@ -136,6 +164,7 @@ RENEGOTIATED-CONNECTION"
 				  (:max-fragment-length 1) (:trusted-ca-keys 3)
 				  (:truncated-hmac 4) (:status-request 5)
 				  (:renegotiation-info +renegotiation-info+)
+				  (:supported-groups 10) (:ec-point-formats 11)
 				  (otherwise (error "Unsupported extension type")))
 				2))
     (replace ext (integer-to-octets ext-len 2) :start1 2)

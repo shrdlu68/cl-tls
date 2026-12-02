@@ -52,7 +52,10 @@ handshake, so the connection may be subject to plaintext injection.")
 			   :accessor client-certificate-url)
    (supported-signature-algorithms :initarg :supported-signature-algorithms
 				   :initform :default
-				   :accessor supported-signature-algorithms)))
+				   :accessor supported-signature-algorithms)
+   ;; Named curves offered by the client, :default if it didn't say
+   (supported-groups :initform :default
+		     :accessor supported-groups)))
 
 (defclass session ()
   ((role :initarg :role)
@@ -88,6 +91,12 @@ handshake, so the connection may be subject to plaintext injection.")
    (dh-params :initform nil)
    (dh-Y :initform nil)
    (dhe-private-key :initform nil)
+   ;; ECDHE
+   (named-curve :initform nil)
+   (ecdhe-private-key :initform nil)
+   (ecdh-peer-public-value :initform nil)
+   (prf-algorithm :initform :sha256)
+   (fixed-iv-length :initform 0)	;Implicit AEAD nonce length
    (extensions-data :initform (make-instance 'hello-extensions))
    ;; RFC 5746 secure renegotiation
    (secure-renegotiation :initform nil)
@@ -237,6 +246,29 @@ which is left in the clear."
        (ironclad:decrypt-in-place (cs-cipher-object state) ciphertext))
       (:null nil))))
 
+(defun record-header-data (sequence-number content-type version length)
+  "seq_num + type + version + length, as covered by the MAC (RFC 5246
+6.2.3.1) and the AEAD additional data (6.2.3.3)"
+  (let ((data (make-array 13 :element-type 'octet)))
+    (replace data (integer-to-octets sequence-number 8))
+    (setf (aref data 8) content-type)
+    (replace data version :start1 9)
+    (replace data (integer-to-octets length 2) :start1 11)
+    data))
+
+(defun make-gcm (state explicit-nonce)
+  "An AES-GCM context for one record: the nonce is the implicit
+client/server_write_IV followed by the record's explicit nonce (RFC 5288 3)"
+  (ironclad:make-authenticated-encryption-mode
+   :gcm
+   :cipher-name :aes
+   :key (coerce (cs-key state) '(simple-array (unsigned-byte 8) (*)))
+   :initialization-vector (coerce (cat-vectors (cs-fixed-iv state) explicit-nonce)
+				  '(simple-array (unsigned-byte 8) (*)))))
+
+(defconstant +aead-explicit-nonce-length+ 8)
+(defconstant +aead-tag-length+ 16)
+
 (defun record-mac (state sequence-number version content-type message)
   "The MAC of a record (RFC 5246 6.2.3.1)"
   (let ((hmac (ironclad:make-hmac (cs-mac-key state) (cs-mac-algorithm state)))
@@ -275,6 +307,26 @@ between bad padding and a bad MAC (RFC 5246 6.2.3.2)."
     (flet ((bad-record-mac (why)
 	     (error 'exception :log why :alert :bad-record-mac)))
       (ecase (cs-cipher-type state)
+	(:aead
+	 ;; GenericAEADCipher: explicit nonce, ciphertext, tag
+	 (let ((length (length ciphertext)))
+	   (unless (>= length (+ +aead-explicit-nonce-length+ +aead-tag-length+))
+	     (bad-record-mac "Invalid GenericAEADCipher length"))
+	   (let* ((content-end (- length +aead-tag-length+))
+		  (mode (make-gcm state (subseq ciphertext 0 +aead-explicit-nonce-length+)))
+		  (content
+		    (ironclad:decrypt-message
+		     mode
+		     (coerce (subseq ciphertext +aead-explicit-nonce-length+ content-end)
+			     '(simple-array (unsigned-byte 8) (*)))
+		     :associated-data
+		     (with-slots (sequence-number-read version) session
+		       (record-header-data sequence-number-read content-type version
+					   (- content-end +aead-explicit-nonce-length+))))))
+	     (unless (timing-independent-compare (ironclad:produce-tag mode)
+						 (subseq ciphertext content-end))
+	       (bad-record-mac "Invalid tag in GenericAEADCipher"))
+	     content)))
 	(:block
 	 (let* ((iv-length (cs-record-iv-length state))
 		(block-size (cs-block-size state))
@@ -325,8 +377,26 @@ one record"
   (let* ((state (slot-value session 'write-state))
 	 (mac-length (cs-mac-length state))
 	 (content-length (- end start))
-	 (mac (calculate-mac session content-type (subseq content start end))))
+	 (mac (and (plusp mac-length)
+		   (calculate-mac session content-type (subseq content start end)))))
     (ecase (cs-cipher-type state)
+      (:aead
+       ;; The sequence number is a unique explicit nonce (RFC 5288 3)
+       (with-slots (sequence-number-write version) session
+	 (let* ((explicit-nonce (integer-to-octets sequence-number-write
+						   +aead-explicit-nonce-length+))
+		(mode (make-gcm state explicit-nonce))
+		(ciphertext
+		  (ironclad:encrypt-message
+		   mode
+		   (coerce (subseq content start end)
+			   '(simple-array (unsigned-byte 8) (*)))
+		   :associated-data (record-header-data sequence-number-write
+							content-type version
+							content-length))))
+	   (send-record session content-type
+			(cat-vectors explicit-nonce ciphertext
+				     (ironclad:produce-tag mode))))))
       (:block
        (let* ((iv-length (cs-record-iv-length state))
 	      (block-size (cs-block-size state))
@@ -481,8 +551,18 @@ one record"
   (with-slots (authentication-method
 	       key-exchange-method pre-master-secret
 	       client-random server-random dhe-private-key
-	       priv-key dh-params) session
+	       priv-key dh-params named-curve ecdhe-private-key) session
     (let* ((server-dh-params
+	     (if (eql key-exchange-method :ecdhe)
+		 ;; ServerECDHParams: named_curve, then the public point
+		 (multiple-value-bind (private-key public-value)
+		     (ecdh-generate-key-pair named-curve)
+		   (setf ecdhe-private-key private-key)
+		   (fast-io:with-fast-output (out)
+		     (fast-io:fast-write-byte 3 out) ;ECCurveType named_curve
+		     (fast-io:writeu16-be (named-curve-code named-curve) out)
+		     (fast-io:fast-write-byte (length public-value) out)
+		     (fast-io:fast-write-sequence public-value out)))
 	     (fast-io:with-fast-output (out)
 	       (with-slots (p g) dh-params
 		 (multiple-value-bind (x y)
@@ -501,14 +581,14 @@ one record"
 		     (fast-io:writeu16-be (length dh_g) out)
 		     (fast-io:fast-write-sequence dh_g out)
 		     (fast-io:writeu16-be (length dh_Ys) out)
-		     (fast-io:fast-write-sequence dh_Ys out))))))
+		     (fast-io:fast-write-sequence dh_Ys out)))))))
 	   (msg
 	     (fast-io:with-fast-output (out)
 	       (cond
 		 ((and (eql key-exchange-method :anon)
 		       (eql authentication-method :dh))
 		  (fast-io:fast-write-sequence server-dh-params out))
-		 ((and (eql key-exchange-method :dhe)
+		 ((and (member key-exchange-method '(:dhe :ecdhe))
 		       (or (eql authentication-method :rsa)
 			   (eql authentication-method :dsa)))
 		  (fast-io:fast-write-sequence server-dh-params out)
@@ -528,13 +608,13 @@ one record"
      msg)))
 
 (defmethod send-handshake ((session session) (handshake-type (eql :finished)))
-  (with-slots (role master-secret handshake-messages
+  (with-slots (role master-secret handshake-messages prf-algorithm
 	       client-verify-data server-verify-data) session
     (let* ((label (if (eql role :client) "client finished" "server finished"))
 	   (msg (make-array 16 :element-type 'octet))
 	   (verify-data (prf master-secret label
-			     (ironclad:digest-sequence :sha256 handshake-messages)
-			     12)))
+			     (ironclad:digest-sequence prf-algorithm handshake-messages)
+			     12 prf-algorithm)))
       ;; Handshake type
       (setf (aref msg 0) +finished+)
       ;; Handshake length
@@ -560,8 +640,18 @@ one record"
     (with-slots
 	  (key-exchange-method
 	   pre-master-secret
-	   hello-version pub-key dh-params dh-Y) session
+	   hello-version pub-key dh-params dh-Y
+	   named-curve ecdh-peer-public-value) session
       (cond
+	((eql key-exchange-method :ecdhe)
+	 (multiple-value-bind (private-key public-value)
+	     (ecdh-generate-key-pair named-curve)
+	   (setf pre-master-secret
+		 (ecdh-shared-secret named-curve private-key ecdh-peer-public-value))
+	   ;; ClientECDiffieHellmanPublic
+	   (fast-io:with-fast-output (out)
+	     (fast-io:fast-write-byte (length public-value) out)
+	     (fast-io:fast-write-sequence public-value out))))
 	((eql key-exchange-method :rsa)
 	 (fast-io:with-fast-output (out)
 	   (setf pre-master-secret (make-array 48 :element-type 'octet))
@@ -597,8 +687,18 @@ one record"
   (with-slots
 	(key-exchange-method
 	 pre-master-secret priv-key dhe-private-key
-	 hello-version dh-params dh-Y) session
+	 hello-version dh-params dh-Y named-curve ecdhe-private-key) session
     (cond
+      ((eql key-exchange-method :ecdhe)
+       ;; ClientECDiffieHellmanPublic: ecdh_Yc<1..255>
+       (let ((body (subseq buffer 4)))
+	 (unless (and (>= (length body) 2)
+		      (= (aref body 0) (1- (length body))))
+	   (error 'exception
+		  :log "Malformed ClientKeyExchange message"
+		  :alert :decode-error))
+	 (setf pre-master-secret
+	       (ecdh-shared-secret named-curve ecdhe-private-key (subseq body 1)))))
       ((eql key-exchange-method :rsa)
        (let ((R (get-random-octets 46))
 	     (M (rsa-decrypt (subseq buffer 6) priv-key)))
@@ -702,6 +802,11 @@ one record"
 			    ;; Signature algorithms we accept
 			    (fast-io:fast-write-sequence
 			     (create-signature-algorithms) ext)
+			    ;; ECDHE curves and point format
+			    (fast-io:fast-write-sequence
+			     (create-supported-groups) ext)
+			    (fast-io:fast-write-sequence
+			     (create-ec-point-formats) ext)
 			    ;; SNI
 			    (when peer-dns-name
 			      (fast-io:fast-write-sequence
@@ -722,12 +827,15 @@ one record"
 (defun parse-cipher-suite (cipher-suite session)
   (with-slots (server-random key-exchange-method authentication-method encryption-algorithm
 	       cipher-mode mac-algorithm block-size cipher-type mac-key-length
-	       enc-key-length record-iv-length) session
+	       enc-key-length record-iv-length prf-algorithm fixed-iv-length) session
     ;; Start afresh: this may be a renegotiation to a different suite
     (setf key-exchange-method nil authentication-method nil
 	  encryption-algorithm nil cipher-mode nil cipher-type nil
 	  mac-algorithm nil block-size 0 mac-key-length 0
-	  enc-key-length 0 record-iv-length 0)
+	  enc-key-length 0 record-iv-length 0 fixed-iv-length 0
+	  prf-algorithm (if (find cipher-suite +sha384-prf-suites+ :test #'equalp)
+			    :sha384
+			    :sha256))
     (cond
       ;; Define the key exchange method
       ((find cipher-suite +rsa-key-exchange-suites+ :test #'equalp)
@@ -735,7 +843,9 @@ one record"
       ((find cipher-suite +dh-key-exchange-suites+ :test #'equalp)
        (setf key-exchange-method :dh))
       ((find cipher-suite +dhe-key-exchange-suites+ :test #'equalp)
-       (setf key-exchange-method :dhe)))
+       (setf key-exchange-method :dhe))
+      ((find cipher-suite +ecdhe-key-exchange-suites+ :test #'equalp)
+       (setf key-exchange-method :ecdhe)))
     ;; Define the authentication method
     (cond
       ((find cipher-suite +rsa-authentication-suites+ :test #'equalp)
@@ -770,7 +880,13 @@ one record"
 	      (setf enc-key-length 32)))))
     (cond
       ((find cipher-suite +cbc-mode-ciphers+ :test #'equalp)
-       (setf cipher-mode :cbc)))
+       (setf cipher-mode :cbc))
+      ((find cipher-suite +gcm-mode-ciphers+ :test #'equalp)
+       (setf cipher-mode :gcm
+	     cipher-type :aead
+	     block-size 0
+	     record-iv-length +aead-explicit-nonce-length+
+	     fixed-iv-length 4)))
     ;; Mac algorithm
     (cond
       ((find cipher-suite +md5-ciphers+ :test #'equalp)
@@ -781,7 +897,10 @@ one record"
        (setf mac-key-length 20))
       ((find cipher-suite +sha256-ciphers+ :test #'equalp)
        (setf mac-algorithm :sha256)
-       (setf mac-key-length 32)))))
+       (setf mac-key-length 32))
+      ((find cipher-suite +sha384-ciphers+ :test #'equalp)
+       (setf mac-algorithm :sha384)
+       (setf mac-key-length 48)))))
 
 (defun cipher-suite-supported-p (cs session)
   (with-slots (ciphers) session
@@ -814,10 +933,25 @@ one record"
 	(error 'exception
 	       :log "Malformed ClientHello"
 	       :alert :decode-error))
-      (let ((cs (loop for i from 0 to (- (length cipher-suites) 2) by 2
-		      for suite = (subseq cipher-suites i (+ 2 i))
-		      when (cipher-suite-supported-p suite session)
-			return suite)))
+      (let* ((groups (let ((ext (assoc 10 (parse-hello-extensions extensions))))
+		       (if ext
+			   (parse-supported-groups-extension (cdr ext))
+			   :default)))
+	     ;; Our preferred curve among the client's; without a
+	     ;; supported_groups extension, assume P-256 (RFC 8422 4)
+	     (curve (if (eql groups :default)
+			:secp256r1
+			(find-if (lambda (curve) (member curve groups))
+				 *named-curves*)))
+	     (cs (loop for i from 0 to (- (length cipher-suites) 2) by 2
+		       for suite = (subseq cipher-suites i (+ 2 i))
+		       when (and (cipher-suite-supported-p suite session)
+				 ;; ECDHE needs a curve in common
+				 (or curve
+				     (not (find suite +ecdhe-key-exchange-suites+
+						:test #'equalp))))
+			 return suite)))
+	(setf (slot-value session 'named-curve) curve)
 	(unless cs
 	  (error 'exception
 		 :log "Handshake failure: Client's ciphersuites are not supported/enabled."
@@ -858,8 +992,39 @@ one record"
 
 (defmethod handle-handshake (buffer session (type (eql :server-key-exchange)))
   (with-slots (key-exchange-method authentication-method
-	       client-random pub-key server-random dh-params dh-Y) session
-    (cond ((and (eql key-exchange-method :dh)
+	       client-random pub-key server-random dh-params dh-Y
+	       named-curve ecdh-peer-public-value) session
+    (cond ((eql key-exchange-method :ecdhe)
+	   ;; ServerECDHParams, then the signature over them
+	   (let* ((body (subseq buffer 4))
+		  (length (length body)))
+	     (flet ((malformed ()
+		      (error 'exception
+			     :log "Malformed ServerECDHParams in ServerKeyExchange"
+			     :alert :decode-error)))
+	       (unless (>= length 4) (malformed))
+	       (unless (= (aref body 0) 3)
+		 (error 'exception
+			:log "ServerKeyExchange: only named curves are supported"
+			:alert :handshake-failure))
+	       (let ((curve (decode-named-curve (octets-to-integer body :start 1 :end 3)))
+		     (params-end (+ 4 (aref body 3))))
+		 (unless (and curve (member curve *named-curves*))
+		   (error 'exception
+			  :log "Server chose a curve we did not offer"
+			  :alert :illegal-parameter))
+		 (with-specification-map ((algorithm 2)
+					  (signature (0 65535)))
+		   (if (< params-end length) (subseq body params-end) (malformed))
+		   (malformed)
+		   (unless (verify-signed-params session (subseq body 0 params-end)
+						 algorithm signature)
+		     (error 'exception
+			    :log "Signature verification of ServerECDHParams failed"
+			    :alert :decrypt-error))
+		   (setf named-curve curve
+			 ecdh-peer-public-value (subseq body 4 params-end)))))))
+	  ((and (eql key-exchange-method :dh)
 		(eql authentication-method :anon))
 	   (with-specification-map ((dh_p  (1 65535))
 				    (dh_g  (1 65535))
@@ -908,12 +1073,13 @@ one record"
 		  :alert :unexpected-message)))))
 
 (defmethod handle-handshake (buffer session (type (eql :finished)))
-  (with-slots (role master-secret handshake-messages state
+  (with-slots (role master-secret handshake-messages state prf-algorithm
 	       client-verify-data server-verify-data) session
     (let* ((label (if (eql role :client) "server finished" "client finished"))
 	   (verify-data
 	     (prf master-secret label
-		  (ironclad:digest-sequence :sha256 handshake-messages) 12)))
+		  (ironclad:digest-sequence prf-algorithm handshake-messages)
+		  12 prf-algorithm)))
       (unless (timing-independent-compare verify-data (subseq buffer 4))
 	(error 'exception
 	       :log "Invalid verify-data in finished message"
@@ -1111,6 +1277,10 @@ one record"
       (setf server-random (subseq random 0))
       (when resumable
 	(setf session-id (subseq session_id 0)))
+      (unless (cipher-suite-supported-p cipher-suite session)
+	(error 'exception
+	       :log "Server selected a cipher suite we did not offer"
+	       :alert :illegal-parameter))
       (parse-cipher-suite cipher-suite session)
       ;; Secure renegotiation (RFC 5746). Other extensions are ignored
       ;; for now.
@@ -1376,7 +1546,7 @@ one record"
 	   (unless (eql authentication-method :anon) (get-handshake-message session))))
     
     ;; Get the Server Key Exchange message if DHE_DSS DHE_RSA or DH_anon
-    (when (or (and (eql key-exchange-method :dhe)
+    (when (or (and (member key-exchange-method '(:dhe :ecdhe))
 		   (find authentication-method '(:dsa :rsa)))
 	      (and (eql key-exchange-method :dh)
 		   (eql authentication-method :anon)))
@@ -1434,7 +1604,7 @@ one record"
     ;; Send the server certificate
     (send-handshake session :certificate)
     ;; Send the Server Key Echange for DHE_DSS, DHE_RSA, and DH_anon
-    (when (or (and (eql key-exchange-method :dhe)
+    (when (or (and (member key-exchange-method '(:dhe :ecdhe))
 		   (find authentication-method '(:dsa :rsa)))
 	      (and (eql key-exchange-method :dh)
 		   (eql authentication-method :anon)))
@@ -1502,6 +1672,7 @@ one record"
     (:rsa-ke +rsa-key-exchange-suites+)
     (:dh +dh-key-exchange-suites+)
     (:dhe +dhe-key-exchange-suites+)
+    (:ecdhe +ecdhe-key-exchange-suites+)
     (:rsa-auth +rsa-authentication-suites+)
     (:dsa +dss-authentication-suites+)
     (:anon +anon-authentication-suites+)
@@ -1511,9 +1682,11 @@ one record"
     (:aes128 +aes-128-ciphers+)
     (:aes256 +aes-256-ciphers+)
     (:cbc +cbc-mode-ciphers+)
+    (:gcm +gcm-mode-ciphers+)
     (:md5 +md5-ciphers+)
     (:sha1 +sha1-ciphers+)
     (:sha256 +sha256-ciphers+)
+    (:sha384 +sha384-prf-suites+)
     (otherwise (error "~&Unknown cipher suites symbol ~S~%" sym))))
 
 (defun create-cipher-vector (include exclude &optional authentication-method)
@@ -1533,11 +1706,10 @@ one record"
 	 (remove-suites
 	   (loop for sym in exclude appending (symbol-to-suite-list sym)))
 	 (suites
-	   (delete-duplicates
-	    (remove-if
-	     (lambda (arg) (member arg remove-suites :test #'equal))
-	     (union *supported-cipher-suites* add-suites :test #'equal))
-	    :test #'equal))
+	   (remove-if
+	    (lambda (arg) (member arg remove-suites :test #'equal))
+	    (remove-duplicates (append *supported-cipher-suites* add-suites)
+			       :test #'equal :from-end t)))
 	 (vec (fast-io:make-octet-vector (* (length suites) 2)))
 	 (len (length vec)))
     (loop

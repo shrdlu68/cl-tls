@@ -20,6 +20,20 @@
 (defparameter +TLS_RSA_WITH_AES_256_CBC_SHA+           (fast-io:octets-from #(#x0 #x35)))
 (defparameter +TLS_RSA_WITH_AES_128_CBC_SHA256+        (fast-io:octets-from #(#x0 #x3C)))
 (defparameter +TLS_RSA_WITH_AES_256_CBC_SHA256+        (fast-io:octets-from #(#x0 #x3D)))
+;; AES-GCM (RFC 5288)
+(defparameter +TLS_RSA_WITH_AES_128_GCM_SHA256+        (fast-io:octets-from #(#x0 #x9C)))
+(defparameter +TLS_RSA_WITH_AES_256_GCM_SHA384+        (fast-io:octets-from #(#x0 #x9D)))
+(defparameter +TLS_DHE_RSA_WITH_AES_128_GCM_SHA256+    (fast-io:octets-from #(#x0 #x9E)))
+(defparameter +TLS_DHE_RSA_WITH_AES_256_GCM_SHA384+    (fast-io:octets-from #(#x0 #x9F)))
+(defparameter +TLS_DHE_DSS_WITH_AES_128_GCM_SHA256+    (fast-io:octets-from #(#x0 #xA2)))
+(defparameter +TLS_DHE_DSS_WITH_AES_256_GCM_SHA384+    (fast-io:octets-from #(#x0 #xA3)))
+;; Ephemeral ECDH with RSA authentication (RFC 8422, RFC 5289)
+(defparameter +TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA+     (fast-io:octets-from #(#xC0 #x13)))
+(defparameter +TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA+     (fast-io:octets-from #(#xC0 #x14)))
+(defparameter +TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256+  (fast-io:octets-from #(#xC0 #x27)))
+(defparameter +TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384+  (fast-io:octets-from #(#xC0 #x28)))
+(defparameter +TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256+  (fast-io:octets-from #(#xC0 #x2F)))
+(defparameter +TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384+  (fast-io:octets-from #(#xC0 #x30)))
 ;; "The following cipher suite definitions are used for server-
 ;;   authenticated (and optionally client-authenticated) Diffie-Hellman."
 (defparameter +TLS_DH_DSS_WITH_3DES_EDE_CBC_SHA+       (fast-io:octets-from #(#x0 #x0D)))
@@ -53,7 +67,9 @@
 (defparameter +TLS_DH_anon_WITH_AES_256_CBC_SHA256+    (fast-io:octets-from #(#x0 #x6D)))
 
 (defparameter +rsa-key-exchange-suites+
-  (list +TLS_RSA_WITH_NULL_SHA+
+  (list +TLS_RSA_WITH_AES_128_GCM_SHA256+
+	+TLS_RSA_WITH_AES_256_GCM_SHA384+
+	+TLS_RSA_WITH_NULL_SHA+
 	+TLS_RSA_WITH_NULL_SHA256+
 	+TLS_RSA_WITH_RC4_128_MD5+
 	+TLS_RSA_WITH_RC4_128_SHA+
@@ -82,7 +98,11 @@
 	+TLS_DH_anon_WITH_AES_256_CBC_SHA256+))
 
 (defparameter +dhe-key-exchange-suites+
-  (list +TLS_DHE_DSS_WITH_3DES_EDE_CBC_SHA+
+  (list +TLS_DHE_RSA_WITH_AES_128_GCM_SHA256+
+	+TLS_DHE_RSA_WITH_AES_256_GCM_SHA384+
+	+TLS_DHE_DSS_WITH_AES_128_GCM_SHA256+
+	+TLS_DHE_DSS_WITH_AES_256_GCM_SHA384+
+	+TLS_DHE_DSS_WITH_3DES_EDE_CBC_SHA+
 	+TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA+
 	+TLS_DHE_DSS_WITH_AES_128_CBC_SHA+
 	+TLS_DHE_RSA_WITH_AES_128_CBC_SHA+
@@ -94,7 +114,17 @@
 	+TLS_DHE_RSA_WITH_AES_256_CBC_SHA256+))
 
 (defparameter +rsa-authentication-suites+
-  (list +TLS_RSA_WITH_NULL_MD5+
+  (list +TLS_RSA_WITH_AES_128_GCM_SHA256+
+	+TLS_RSA_WITH_AES_256_GCM_SHA384+
+	+TLS_DHE_RSA_WITH_AES_128_GCM_SHA256+
+	+TLS_DHE_RSA_WITH_AES_256_GCM_SHA384+
+	+TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256+
+	+TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384+
+	+TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256+
+	+TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384+
+	+TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA+
+	+TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA+
+	+TLS_RSA_WITH_NULL_MD5+
 	+TLS_RSA_WITH_NULL_SHA+
 	+TLS_RSA_WITH_NULL_SHA256+
 	+TLS_RSA_WITH_RC4_128_MD5+
@@ -116,7 +146,9 @@
 	+TLS_DHE_RSA_WITH_AES_256_CBC_SHA256+))
 
 (defparameter +dss-authentication-suites+
-  (list +TLS_DH_DSS_WITH_3DES_EDE_CBC_SHA+
+  (list +TLS_DHE_DSS_WITH_AES_128_GCM_SHA256+
+	+TLS_DHE_DSS_WITH_AES_256_GCM_SHA384+
+	+TLS_DH_DSS_WITH_3DES_EDE_CBC_SHA+
 	+TLS_DHE_DSS_WITH_3DES_EDE_CBC_SHA+
 	+TLS_DH_DSS_WITH_AES_128_CBC_SHA+
 	+TLS_DHE_DSS_WITH_AES_128_CBC_SHA+
@@ -154,7 +186,19 @@
 	+TLS_DH_anon_WITH_3DES_EDE_CBC_SHA+))
 
 (defparameter +aes-encryption-suites+
-  (list +TLS_RSA_WITH_AES_128_CBC_SHA+
+  (list +TLS_RSA_WITH_AES_128_GCM_SHA256+
+	+TLS_RSA_WITH_AES_256_GCM_SHA384+
+	+TLS_DHE_RSA_WITH_AES_128_GCM_SHA256+
+	+TLS_DHE_RSA_WITH_AES_256_GCM_SHA384+
+	+TLS_DHE_DSS_WITH_AES_128_GCM_SHA256+
+	+TLS_DHE_DSS_WITH_AES_256_GCM_SHA384+
+	+TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256+
+	+TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384+
+	+TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256+
+	+TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384+
+	+TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA+
+	+TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA+
+	+TLS_RSA_WITH_AES_128_CBC_SHA+
 	+TLS_RSA_WITH_AES_256_CBC_SHA+
 	+TLS_RSA_WITH_AES_128_CBC_SHA256+
 	+TLS_RSA_WITH_AES_256_CBC_SHA256+
@@ -180,7 +224,13 @@
 	+TLS_DH_anon_WITH_AES_256_CBC_SHA256+))
 
 (defparameter +aes-128-ciphers+
-  (list +TLS_RSA_WITH_AES_128_CBC_SHA+
+  (list +TLS_RSA_WITH_AES_128_GCM_SHA256+
+	+TLS_DHE_RSA_WITH_AES_128_GCM_SHA256+
+	+TLS_DHE_DSS_WITH_AES_128_GCM_SHA256+
+	+TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256+
+	+TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256+
+	+TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA+
+	+TLS_RSA_WITH_AES_128_CBC_SHA+
 	+TLS_RSA_WITH_AES_128_CBC_SHA256+
 	+TLS_DH_DSS_WITH_AES_128_CBC_SHA+
 	+TLS_DH_RSA_WITH_AES_128_CBC_SHA+
@@ -194,7 +244,13 @@
 	+TLS_DH_anon_WITH_AES_128_CBC_SHA256+))
 
 (defparameter +aes-256-ciphers+
-  (list +TLS_RSA_WITH_AES_256_CBC_SHA+
+  (list +TLS_RSA_WITH_AES_256_GCM_SHA384+
+	+TLS_DHE_RSA_WITH_AES_256_GCM_SHA384+
+	+TLS_DHE_DSS_WITH_AES_256_GCM_SHA384+
+	+TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384+
+	+TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384+
+	+TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA+
+	+TLS_RSA_WITH_AES_256_CBC_SHA+
 	+TLS_RSA_WITH_AES_256_CBC_SHA256+
 	+TLS_DH_DSS_WITH_AES_256_CBC_SHA+
 	+TLS_DH_RSA_WITH_AES_256_CBC_SHA+
@@ -208,7 +264,11 @@
 	+TLS_DH_anon_WITH_AES_256_CBC_SHA256+))
 
 (defparameter +cbc-mode-ciphers+
-  (list +TLS_RSA_WITH_AES_128_CBC_SHA+
+  (list +TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256+
+	+TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384+
+	+TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA+
+	+TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA+
+	+TLS_RSA_WITH_AES_128_CBC_SHA+
 	+TLS_RSA_WITH_AES_256_CBC_SHA+
 	+TLS_RSA_WITH_AES_128_CBC_SHA256+
 	+TLS_RSA_WITH_AES_256_CBC_SHA256+
@@ -246,7 +306,9 @@
 	+TLS_DH_anon_WITH_RC4_128_MD5+))
 
 (defparameter +sha1-ciphers+
-  (list +TLS_RSA_WITH_NULL_SHA+
+  (list +TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA+
+	+TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA+
+	+TLS_RSA_WITH_NULL_SHA+
 	+TLS_RSA_WITH_RC4_128_SHA+
 	+TLS_RSA_WITH_3DES_EDE_CBC_SHA+
 	+TLS_RSA_WITH_AES_128_CBC_SHA+
@@ -268,7 +330,8 @@
 	+TLS_DH_anon_WITH_AES_256_CBC_SHA+))
 
 (defparameter +sha256-ciphers+
-  (list +TLS_RSA_WITH_NULL_SHA256+
+  (list +TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256+
+	+TLS_RSA_WITH_NULL_SHA256+
 	+TLS_RSA_WITH_AES_128_CBC_SHA256+
 	+TLS_RSA_WITH_AES_256_CBC_SHA256+
 	+TLS_DH_DSS_WITH_AES_128_CBC_SHA256+
@@ -318,6 +381,51 @@
 ;; no certificate must be in place. The ECDH public keys are exchanged in
 ;; SERVER KEY EXCHANGE and CLIENT KEY EXCHANGE messages.
 
+(defparameter +ecdhe-key-exchange-suites+
+  ;; Ephemeral ECDH key exchange (RFC 8422)
+  (list +TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256+
+	+TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384+
+	+TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256+
+	+TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384+
+	+TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA+
+	+TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA+))
+
+(defparameter +gcm-mode-ciphers+
+  ;; AEAD: AES in Galois/Counter Mode (RFC 5288)
+  (list +TLS_RSA_WITH_AES_128_GCM_SHA256+
+	+TLS_RSA_WITH_AES_256_GCM_SHA384+
+	+TLS_DHE_RSA_WITH_AES_128_GCM_SHA256+
+	+TLS_DHE_RSA_WITH_AES_256_GCM_SHA384+
+	+TLS_DHE_DSS_WITH_AES_128_GCM_SHA256+
+	+TLS_DHE_DSS_WITH_AES_256_GCM_SHA384+
+	+TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256+
+	+TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384+))
+
+(defparameter +sha384-ciphers+
+  ;; HMAC-SHA384 record MAC
+  (list +TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384+))
+
+(defparameter +sha384-prf-suites+
+  ;; Suites whose PRF uses SHA-384 rather than SHA-256 (RFC 5288, RFC 5289)
+  (list +TLS_RSA_WITH_AES_256_GCM_SHA384+
+	+TLS_DHE_RSA_WITH_AES_256_GCM_SHA384+
+	+TLS_DHE_DSS_WITH_AES_256_GCM_SHA384+
+	+TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384+
+	+TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384+))
+
+(defparameter +preferred-suites+
+  ;; Offered first, in this order: forward secrecy and AEAD
+  (list +TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256+
+	+TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384+
+	+TLS_DHE_RSA_WITH_AES_128_GCM_SHA256+
+	+TLS_DHE_RSA_WITH_AES_256_GCM_SHA384+
+	+TLS_DHE_DSS_WITH_AES_128_GCM_SHA256+
+	+TLS_DHE_DSS_WITH_AES_256_GCM_SHA384+
+	+TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256+
+	+TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384+
+	+TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA+
+	+TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA+))
+
 (defparameter *supported-cipher-suites*
   (remove-if
    (lambda (arg) (member arg
@@ -328,8 +436,11 @@
 				 +rc4-encryption-suites+
 				 +3des-encryption-suites+)
 			 :test #'equal))
-   (append
-    +rsa-key-exchange-suites+
-    +dh-key-exchange-suites+
-    +dhe-key-exchange-suites+
-    +dss-authentication-suites+)))
+   (remove-duplicates
+    (append
+     +preferred-suites+
+     +rsa-key-exchange-suites+
+     +dh-key-exchange-suites+
+     +dhe-key-exchange-suites+
+     +dss-authentication-suites+)
+    :test #'equal :from-end t)))
