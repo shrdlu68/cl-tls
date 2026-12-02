@@ -1,6 +1,6 @@
 CL-TLS is a prototype Common Lisp implementation 
 of TLS and related protocols and standards including:
-* RFC5246
+* RFC8446 (TLS 1.3) and RFC5246 (TLS 1.2)
 * ASN.1
 * x{501,509}
 * PKCS{1,3,5,8}
@@ -41,9 +41,14 @@ I also intend to fully document the internals of CL-TLS.
 
 So far:
 * You can initiate sessions and exchange data through a TLS tunnel
-  either as a server or a client, with RSA, DHE or ECDHE (X25519,
-  P-256, P-384) key exchange, RSA, ECDSA (P-256, P-384) or DSA
-  certificates, and AES-CBC or AES-GCM.
+  either as a server or a client, over TLS 1.3 or TLS 1.2, negotiated
+  automatically (cl-tls:*tls-versions*, by default '(:tls1.3 :tls1.2)).
+* TLS 1.3: AES-128-GCM and AES-256-GCM suites, X25519/P-256/P-384 key
+  exchange with HelloRetryRequest, RSA-PSS and ECDSA signatures, client
+  certificates and KeyUpdate. Session tickets from servers are ignored:
+  there is no resumption or 0-RTT.
+* TLS 1.2: RSA, DHE or ECDHE (X25519, P-256, P-384) key exchange, RSA,
+  ECDSA (P-256, P-384) or DSA certificates, and AES-CBC or AES-GCM.
 * Certificate path validation works for certificates signed using
   RSA, ECDSA or DSA, with revocation checking through OCSP.
 * Support for PEM-encoded certificate chains.

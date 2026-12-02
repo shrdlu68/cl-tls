@@ -42,7 +42,9 @@
 				   (:file "alert")
 				   (:file "crypto")
 				   (:file "extensions")
-				   (:file "tls")))))))
+				   (:file "tls13-common")
+				   (:file "tls")
+				   (:file "tls13")))))))
 
 (asdf:defsystem cl-tls/tests
   :description "Tests for cl-tls. The interop suite needs the openssl command."
@@ -54,6 +56,7 @@
 			     (:file "record-layer")
 			     (:file "handshake")
 			     (:file "x509")
+			     (:file "tls13")
 			     (:file "interop"))))
   :perform (test-op (o c)
 	     (unless (uiop:symbol-call :cl-tls/tests :run-tests)

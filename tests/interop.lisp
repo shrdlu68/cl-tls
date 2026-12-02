@@ -19,6 +19,13 @@
 					 :ignore-error-status t)))))
 
 
+(defparameter *openssl-version* "-tls1_2"
+  "The OpenSSL option that fixes the protocol version: -tls1_2 or -tls1_3")
+
+(defun cipher-option ()
+  "OpenSSL's option restricting the cipher suites of the current version"
+  (if (equal *openssl-version* "-tls1_3") "-ciphersuites" "-cipher"))
+
 (defparameter *server-certificate* "server"
   "Fixture name of the certificate and key the server uses, cl-tls or
 OpenSSL")
@@ -71,6 +78,16 @@ within *TIMEOUT* seconds"
 (defun containing (string)
   (lambda (output) (search string output)))
 
+(defun occurring (string n)
+  "True of output containing STRING at least N times"
+  (lambda (output)
+    (>= (loop with start = 0
+	      for position = (search string output :start2 start)
+	      while position
+	      count t
+	      do (setf start (1+ position)))
+	n)))
+
 (defun with-count (char n)
   (lambda (output) (>= (count char output) n)))
 
@@ -91,16 +108,21 @@ within *TIMEOUT* seconds"
      (unwind-protect (progn ,@body)
        (stop-openssl ,var))))
 
+(defparameter *settings*
+  '(tls::*debug-stream* tls:*tls-versions* tls:*signature-algorithms* tls:*named-curves*
+    tls:*revocation-checking* tls:*allow-legacy-server-connect* tls:*min-dh-prime-bits*)
+  "cl-tls settings a test may bind, passed on to the threads it starts")
+
 (defun in-background (function)
   "Call FUNCTION in a new thread. Returns a function that waits up to
 *TIMEOUT* seconds for its value, then returns it, or the error it
 signalled, or :TIMEOUT. Keeps a stuck peer from hanging the tests."
-  (let* ((debug-stream tls::*debug-stream*)
+  (let* ((settings (mapcar #'symbol-value *settings*))
 	 (done nil)
 	 (result nil)
 	 (thread (bt:make-thread
 		  (lambda ()
-		    (let ((tls::*debug-stream* debug-stream))
+		    (progv *settings* settings
 		      (setf result (handler-case (multiple-value-list (funcall function))
 				     (error (e) (list e)))
 			    done t)))
@@ -145,7 +167,7 @@ signalled, or :TIMEOUT. Keeps a stuck peer from hanging the tests."
 	  (values nil nil nil socket)))))
 
 (defun s-server-arguments (port &rest more)
-  (list "s_server" "-accept" port "-tls1_2" "-naccept" 1
+  (list "s_server" "-accept" port *openssl-version* "-naccept" 1
 	"-cert" (fixture (format nil "~A.pem" *server-certificate*))
 	"-key" (fixture (format nil "~A.key" *server-certificate*))
 	more))
@@ -163,7 +185,7 @@ NIL at the end of the tunnel, :TIMEOUT if nothing arrives in time"
 send *MESSAGE-SIZE* octets, then receive a line"
   (let ((port (next-port)))
     (with-openssl (server (s-server-arguments port
-					      (and cipher (list "-cipher" cipher))
+					      (and cipher (list (cipher-option) cipher))
 					      (and groups (list "-groups" groups))))
       (when (is-true (wait-for server (containing "ACCEPT")) "s_server did not start")
 	(multiple-value-bind (reader writer closer socket) (connect port)
@@ -217,7 +239,7 @@ returns :CLOSED, or the condition that ended the connection."
 	 (usocket:socket-close listener))))))
 
 (defun s-client-arguments (port &rest more)
-  (list "s_client" "-connect" (format nil "127.0.0.1:~D" port) "-tls1_2"
+  (list "s_client" "-connect" (format nil "127.0.0.1:~D" port) *openssl-version*
 	"-CAfile" (fixture "root.pem") "-verify_return_error" more))
 
 (defun server-exchange (&key cipher groups expected-key listener-options)
@@ -227,7 +249,7 @@ given: *MESSAGE-SIZE* octets echoed back"
   (let* ((port (next-port))
 	 (server (start-echo-server port)))
     (with-openssl (client (s-client-arguments port
-					      (and cipher (list "-cipher" cipher))
+					      (and cipher (list (cipher-option) cipher))
 					      (and groups (list "-groups" groups))))
       (when (is-true (wait-for client (containing "Verify return code: 0 (ok)"))
 		     "~A ~@[~A ~]: handshake failed: ~A"
@@ -474,3 +496,143 @@ given: *MESSAGE-SIZE* octets echoed back"
   (server-exchange :cipher "DHE-RSA-AES128-GCM-SHA256"
 		   :expected-key "DH, 2048 bits"
 		   :listener-options (list :dh-params nil)))
+
+;;; TLS 1.3
+
+(defmacro def-tls13-test (name &body body)
+  `(def-interop-test ,name
+     (let ((*openssl-version* "-tls1_3"))
+       ,@body)))
+
+(defparameter *tls13-suites* '("TLS_AES_128_GCM_SHA256" "TLS_AES_256_GCM_SHA384"))
+
+(def-tls13-test tls13-client
+  (client-exchange)
+  (dolist (cipher *tls13-suites*)
+    (client-exchange :cipher cipher)))
+
+(def-tls13-test tls13-client-groups
+  "X25519 needs one round trip; P-256 and P-384 a HelloRetryRequest, as
+cl-tls first sends an X25519 share only"
+  (dolist (groups '("X25519" "P-256" "P-384"))
+    (client-exchange :groups groups)))
+
+(def-tls13-test tls13-client-ecdsa
+  (let ((*server-certificate* "server-ecdsa"))
+    (client-exchange)))
+
+(def-tls13-test tls13-server
+  (server-exchange :expected-key "X25519")
+  (dolist (cipher *tls13-suites*)
+    (server-exchange :cipher cipher)))
+
+(def-tls13-test tls13-server-groups
+  "Client shares for P-256 and P-384 are used directly. With only an
+X25519MLKEM768 share, which cl-tls does not support, it asks for P-384 with
+a HelloRetryRequest."
+  (loop for (groups key) in '(("P-256" "ECDH, prime256v1") ("P-384" "ECDH, secp384r1")
+			      ("X25519MLKEM768:P-384" "ECDH, secp384r1"))
+	do (server-exchange :groups groups :expected-key key)))
+
+(def-tls13-test tls13-server-ecdsa
+  (let ((*server-certificate* "server-ecdsa"))
+    (server-exchange)))
+
+(def-tls13-test tls13-client-certificates
+  "RSA and ECDSA client certificates, both ways"
+  (dolist (client '("client" "client-ecdsa"))
+    (let ((port (next-port))
+	  (subject (if (equal client "client") "CN=Test Client" "CN=Test EC Client")))
+      (with-openssl (server (s-server-arguments port "-Verify" 1 "-verify_return_error"
+						"-CAfile" (fixture "root.pem")))
+	(when (is-true (wait-for server (containing "ACCEPT")))
+	  (multiple-value-bind (reader writer closer socket)
+	      (connect port :certificate (fixture (format nil "~A.pem" client))
+			    :private-key (fixture (format nil "~A.key" client)))
+	    (unwind-protect
+		 (when (is-true reader "~A: handshake failed" client)
+		   (funcall writer (babel:string-to-octets (format nil "authenticated~%")))
+		   (is-true (wait-for server (containing (format nil "subject=~A" subject))))
+		   (is-true (wait-for server (containing "authenticated")))
+		   (funcall closer))
+	      (usocket:socket-close socket))))))
+    (initialize-test-listener :ca-certificates (fixture "root.pem")
+			      :require-authentication-p t)
+    (let* ((port (next-port))
+	   (server (start-echo-server port)))
+      (with-openssl (openssl (s-client-arguments port
+						 "-cert" (fixture (format nil "~A.pem" client))
+						 "-key" (fixture (format nil "~A.key" client))))
+	(when (is-true (wait-for openssl (containing "Verify return code: 0 (ok)")))
+	  (send-line openssl "authenticated")
+	  (is-true (wait-for openssl (containing "echo:authenticated"))
+		   "~A: no echo: ~A" client (openssl-output-so-far openssl))))
+      (is (eql :closed (funcall server)))))
+  ;; Required but not sent: certificate_required
+  (initialize-test-listener :ca-certificates (fixture "root.pem")
+			    :require-authentication-p t)
+  (let* ((port (next-port))
+	 (server (start-echo-server port)))
+    (with-openssl (openssl (s-client-arguments port))
+      (send-line openssl "hello")
+      (is-true (wait-for openssl (containing "certificate required"))
+	       "No certificate_required alert: ~A" (openssl-output-so-far openssl)))
+    (is (typep (funcall server) 'error))))
+
+(def-tls13-test tls13-key-update
+  "KeyUpdate from either side, with and without update_requested"
+  (let ((port (next-port)))
+    ;; -msg shows when s_server sends its KeyUpdate
+    (with-openssl (server (s-server-arguments port "-msg"))
+      (when (is-true (wait-for server (containing "ACCEPT")))
+	(multiple-value-bind (reader writer closer socket) (connect port)
+	  (unwind-protect
+	       (when (is-true reader)
+		 (loop for (command line) in '(("k" "after k") ("K" "after K"))
+		       for n from 1
+		       do (let ((reply (in-background (lambda () (read-string reader)))))
+			    (send-line server command)
+			    (is-true (wait-for server (occurring ">>> TLS 1.3, Handshake [length 0005], KeyUpdate" n)))
+			    (send-line server line)
+			    (is (equal line (funcall reply)))
+			    (funcall writer (babel:string-to-octets (format nil "~A back~%" line)))
+			    (is-true (wait-for server (containing (format nil "~A back" line)))
+				     "Nothing received after s_server's ~A" command)))
+		 (funcall closer))
+	    (usocket:socket-close socket))))))
+  (initialize-test-listener)
+  (let* ((port (next-port))
+	 (server (start-echo-server port)))
+    (with-openssl (client (s-client-arguments port))
+      (when (is-true (wait-for client (containing "Verify return code: 0 (ok)")))
+	(loop for (command line) in '(("k" "after k") ("K" "after K"))
+	      for n from 1
+	      do (send-line client command)
+		 (is-true (wait-for client (occurring "KEYUPDATE" n)))
+		 (send-line client line)
+		 (is-true (wait-for client (containing (format nil "echo:~A" line)))
+			  "No echo after s_client's ~A: ~A" command
+			  (openssl-output-so-far client)))))
+    (is (eql :closed (funcall server)))))
+
+(def-interop-test version-negotiation
+  "TLS 1.2 with peers limited to it; a failure when the versions do not meet"
+  ;; cl-tls offering both, OpenSSL limited to 1.2 is covered by every TLS
+  ;; 1.2 test above
+  (let ((tls:*tls-versions* '(:tls1.2))
+	(*openssl-version* "-tls1_3")
+	(port (next-port)))
+    (with-openssl (server (s-server-arguments port))
+      (when (is-true (wait-for server (containing "ACCEPT")))
+	(multiple-value-bind (reader writer closer socket) (connect port)
+	  (declare (ignore writer closer))
+	  (unwind-protect (is-false reader "TLS 1.2-only client connected to a TLS 1.3-only server")
+	    (usocket:socket-close socket))))))
+  (let ((tls:*tls-versions* '(:tls1.3)))
+    (initialize-test-listener)
+    (let* ((port (next-port))
+	   (server (start-echo-server port)))
+      (with-openssl (client (s-client-arguments port))
+	(is-true (wait-for client (containing "protocol version"))
+		 "No protocol_version alert: ~A" (openssl-output-so-far client)))
+      (is (typep (funcall server) 'error)))))

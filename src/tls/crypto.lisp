@@ -51,8 +51,13 @@ specifies otherwise."
   (mac-length 0)
   (key nil)
   (mac-key nil)
-  (fixed-iv nil)			;Implicit part of the AEAD nonce
-  (cipher-object nil))			;Stream cipher state (RC4)
+  (fixed-iv nil)			;Implicit part of the AEAD nonce; in TLS
+					;1.3 the whole per-connection IV
+  (cipher-object nil)			;Stream cipher state (RC4)
+  ;; TLS 1.3: the traffic secret the key and IV come from, and the hash,
+  ;; for KeyUpdate
+  (traffic-secret nil)
+  (hash nil))
 
 (defun gen-key-material (session)
   "Derive the master secret and keys for the negotiated cipher suite, and
@@ -175,10 +180,16 @@ value. An invalid public value is an illegal_parameter."
 ;; Signature algorithms (RFC 5246 7.4.1.4.1)
 
 (defparameter *signature-algorithms*
-  '((:sha256 :ecdsa) (:sha256 :rsa) (:sha384 :ecdsa) (:sha384 :rsa)
-    (:sha512 :ecdsa) (:sha512 :rsa) (:sha256 :dsa))
+  '((:sha256 :ecdsa) (:sha256 :rsa-pss) (:sha256 :rsa)
+    (:sha384 :ecdsa) (:sha384 :rsa-pss) (:sha384 :rsa)
+    (:sha512 :ecdsa) (:sha512 :rsa-pss) (:sha512 :rsa)
+    (:sha256 :dsa))
   "The (hash signature) pairs cl-tls offers to peers and accepts from them,
-in order of preference. SHA-1 and MD5 are excluded (RFC 9155).")
+in order of preference. SHA-1 and MD5 are excluded (RFC 9155). :rsa-pss is
+RSASSA-PSS with an RSA (rsaEncryption) key, the rsa_pss_rsae_* schemes of
+RFC 8446, which TLS 1.2 may use too. In TLS 1.3, :ecdsa pairs also fix the
+curve (SHA-256 with P-256, SHA-384 with P-384), and :rsa and :dsa are not
+used for handshake signatures.")
 
 (defun hash-algorithm-code (hash)
   (ecase hash (:md5 1) (:sha1 2) (:sha224 3) (:sha256 4) (:sha384 5) (:sha512 6)))
@@ -186,25 +197,36 @@ in order of preference. SHA-1 and MD5 are excluded (RFC 9155).")
 (defun signature-algorithm-code (signature)
   (ecase signature (:rsa 1) (:dsa 2) (:ecdsa 3)))
 
+(defun signature-algorithm-octets (algorithm)
+  "The two octets of a (hash signature) pair: SignatureAndHashAlgorithm in
+TLS 1.2, SignatureScheme in TLS 1.3"
+  (destructuring-bind (hash signature) algorithm
+    (if (eql signature :rsa-pss)
+	;; rsa_pss_rsae_sha256/384/512: 0x0804, 0x0805, 0x0806
+	(list 8 (ecase hash (:sha256 4) (:sha384 5) (:sha512 6)))
+	(list (hash-algorithm-code hash) (signature-algorithm-code signature)))))
+
 (defun encode-signature-algorithms (algorithms)
   "Encode a list of (hash signature) pairs as SignatureAndHashAlgorithm octets"
-  (let ((out (make-octet-vector :length (* 2 (length algorithms)))))
-    (loop for (hash signature) in algorithms
-	  for i from 0 by 2
-	  do (setf (aref out i) (hash-algorithm-code hash)
-		   (aref out (1+ i)) (signature-algorithm-code signature)))
-    out))
+  (make-octet-vector :initial-contents
+		     (loop for algorithm in algorithms
+			   append (signature-algorithm-octets algorithm))))
 
 (defun decode-signature-algorithm (hash-code signature-code)
   "The (hash signature) pair for a SignatureAndHashAlgorithm, NIL if unknown"
-  (let ((hash (case hash-code
-		(1 :md5) (2 :sha1) (3 :sha224) (4 :sha256) (5 :sha384) (6 :sha512)))
-	(signature (case signature-code (1 :rsa) (2 :dsa) (3 :ecdsa))))
-    (and hash signature (list hash signature))))
+  (if (= hash-code 8)
+      (case signature-code
+	(4 (list :sha256 :rsa-pss))
+	(5 (list :sha384 :rsa-pss))
+	(6 (list :sha512 :rsa-pss)))
+      (let ((hash (case hash-code
+		    (1 :md5) (2 :sha1) (3 :sha224) (4 :sha256) (5 :sha384) (6 :sha512)))
+	    (signature (case signature-code (1 :rsa) (2 :dsa) (3 :ecdsa))))
+	(and hash signature (list hash signature)))))
 
 (defun decode-signature-algorithms (octets)
   "Decode a list of SignatureAndHashAlgorithm values, skipping unknown ones
-such as the RSA-PSS and EdDSA code points peers commonly include"
+such as the EdDSA code points peers commonly include"
   (unless (evenp (length octets))
     (error 'exception
 	   :log "Odd-length SignatureAndHashAlgorithm list"
@@ -283,7 +305,7 @@ mandates SHA-1."
 		     (if (eql signature-alg :ecdsa)
 			 (ecdsa-key-curve pub-key)
 			 (typep pub-key (ecase signature-alg
-					  (:rsa 'ironclad:rsa-public-key)
+					  ((:rsa :rsa-pss) 'ironclad:rsa-public-key)
 					  (:dsa 'ironclad:dsa-public-key)))))
 	  (fail))
 	(ecase signature-alg
@@ -305,6 +327,8 @@ mandates SHA-1."
 							       :q))))))))
 	  (:rsa
 	   (rsassa-pkcs1.5-verify pub-key data signature hash-alg))
+	  (:rsa-pss
+	   (rsassa-pss-verify pub-key data signature hash-alg))
 	  (:ecdsa
 	   (ecdsa-verify pub-key (ironclad:digest-sequence hash-alg data) signature)))))))
 

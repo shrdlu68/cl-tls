@@ -83,3 +83,16 @@ the modulus (RFC 8017 8.2.1), including any leading zero octets"
     (let* ((M (ironclad:encrypt-message pub-key signature))
 	   (EM (emsa-pkcs1-v1.5-encode msg k hash-algorithm)))
       (timing-independent-compare M EM))))
+
+(defun rsassa-pss-sign (priv-key msg hash-algorithm)
+  "RSASSA-PSS signature of MSG with MGF1 and a salt as long as the digest,
+as TLS requires (RFC 8446 4.2.3)"
+  (ironclad:sign-message priv-key msg :pss hash-algorithm))
+
+(defun rsassa-pss-verify (pub-key msg signature hash-algorithm)
+  "True if SIGNATURE is a valid RSASSA-PSS signature of MSG. Never signals."
+  (handler-case
+      (ironclad:verify-signature pub-key msg
+				 (coerce signature '(simple-array (unsigned-byte 8) (*)))
+				 :pss hash-algorithm)
+    (error () nil)))

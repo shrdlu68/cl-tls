@@ -8,7 +8,7 @@
 (export '(;; TLS
 	  request-tunnel initialize-listener accept-tunnel
 	  *allow-legacy-server-connect* *signature-algorithms* *named-curves*
-	  *revocation-checking* *min-dh-prime-bits*
+	  *revocation-checking* *min-dh-prime-bits* *tls-versions*
 	  tls-stream-error tls-error tunnel-closed
 	  
 	  ;; ASN.1

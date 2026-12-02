@@ -27,6 +27,16 @@
   "Longest handshake message accepted, in octets. The format allows 2^24 - 1;
 OpenSSL's default limit on a certificate list is 100 KiB.")
 
+(defparameter *tls-versions* '(:tls1.3 :tls1.2)
+  "The protocol versions cl-tls offers and accepts, :tls1.3 and/or :tls1.2.
+The highest version both peers support is used.")
+
+(defun tls13-enabled-p ()
+  (member :tls1.3 *tls-versions*))
+
+(defun tls12-enabled-p ()
+  (member :tls1.2 *tls-versions*))
+
 (defparameter *allow-legacy-server-connect* nil
   "When false (the default), a client aborts the handshake with servers that
 do not support secure renegotiation (RFC 5746), as OpenSSL does. Such a
@@ -145,7 +155,23 @@ handshake, so the connection may be subject to plaintext injection.")
    (handshake-messages :accessor handshake-messages
 		       :initform (fast-io:make-octet-vector 0))
    ;; Received handshake octets not yet returned as a complete message
-   (handshake-buffer :initform (fast-io:make-octet-vector 0))))
+   (handshake-buffer :initform (fast-io:make-octet-vector 0))
+   ;; :tls1.2 or :tls1.3, once negotiated
+   (protocol-version :initform nil)
+   ;; TLS 1.3 (see tls13.lisp)
+   (tls13-hash :initform nil)		;Cipher suite hash
+   (tls13-key-length :initform nil)
+   (key-shares :initform nil)		;Client: alist of (curve . private-key)
+   (legacy-session-id :initform nil)	;Sent or echoed
+   (hello-retry-request :initform nil)	;An HRR was sent or received
+   (cookie :initform nil)		;From a HelloRetryRequest
+   (client-hello-octets :initform nil)	;The first ClientHello, for HRR
+   (handshake-secret :initform nil)
+   (master-secret-13 :initform nil)
+   (client-handshake-traffic-secret :initform nil)
+   (server-handshake-traffic-secret :initform nil)
+   (peer-signature-algorithms :initform :default)
+   (certificate-request-context :initform nil)))
 
 (defclass shared-session-slots ()
   ((role :Initform :server
@@ -312,6 +338,9 @@ between bad padding and a bad MAC (RFC 5246 6.2.3.2)."
     (flet ((bad-record-mac (why)
 	     (error 'exception :log why :alert :bad-record-mac)))
       (ecase (cs-cipher-type state)
+	(:tls13
+	 ;; Returns the content and its real type
+	 (tls13-unprotect session content-type ciphertext))
 	(:aead
 	 ;; GenericAEADCipher: explicit nonce, ciphertext, tag
 	 (let ((length (length ciphertext)))
@@ -385,6 +414,9 @@ one record"
 	 (mac (and (plusp mac-length)
 		   (calculate-mac session content-type (subseq content start end)))))
     (ecase (cs-cipher-type state)
+      (:tls13
+       (send-record session +application-data+
+		    (tls13-protect session content-type (subseq content start end))))
       (:aead
        ;; The sequence number is a unique explicit nonce (RFC 5288 3)
        (with-slots (sequence-number-write version) session
@@ -435,8 +467,9 @@ one record"
   (with-slots (session-write-state handshake-messages) session
     ;; Append to handshake messages for verified_data--except hello requests and finished messages
     (when (and (= content-type +handshake+)
-	       (/= (aref payload 0) +finished+)
-	       (/= (aref payload 0) +hello-request+))
+	       (or (eql (slot-value session 'protocol-version) :tls1.3)
+		   (and (/= (aref payload 0) +finished+)
+			(/= (aref payload 0) +hello-request+))))
       (setf handshake-messages
 	    (cat-vectors handshake-messages payload)))
     ;; Fragment and send
@@ -466,6 +499,9 @@ one record"
 	      (setf server-random (make-array 32 :element-type 'octet))
 	      (setf (subseq server-random 0 4) (integer-to-octets (gmt-unix-time) 4))
 	      (setf (subseq server-random 4) (get-random-octets 28))
+	      ;; Negotiating TLS 1.2 while supporting 1.3 (RFC 8446 4.1.3)
+	      (when (tls13-enabled-p)
+		(replace server-random +tls12-downgrade-sentinel+ :start1 24))
 	      (fast-io:fast-write-sequence version msg)
 	      (fast-io:fast-write-sequence server-random msg)
 	      ;; TODO: No session-id for now
@@ -774,7 +810,7 @@ one record"
 	  session-write-state :encrypted)))
 
 (defmethod send-handshake ((session session) (handshake-type (eql :client-hello)))
-  (with-slots (version resumable client-random
+  (with-slots (version resumable client-random legacy-session-id client-hello-octets
 	       session-id ciphers peer-dns-name client-verify-data) session
     (let ((msg (fast-io:with-fast-output (out)
 		 (fast-io:fast-write-sequence version out)
@@ -782,21 +818,37 @@ one record"
 		 ;; uint32 gmt_unix_time;
 		 ;; opaque random_bytes[28];
 		 ;;          } Random;
-		 (setf client-random (make-array 32 :element-type 'octet))
-		 (setf (subseq client-random 0 4) (integer-to-octets (gmt-unix-time) 4))
-		 (get-random-octets 28 (subseq client-random 4))
+		 ;; A ClientHello after a HelloRetryRequest keeps the random
+		 (unless (and client-random (slot-value session 'hello-retry-request))
+		   (setf client-random (get-random-octets 32)))
 		 (fast-io:fast-write-sequence client-random out)
 		 ;; opaque SessionID<0..32>;
-		 (if resumable
-		     (let ((session-id (get-session-id)))
-		       (fast-io:fast-write-byte (length session-id) out)
-		       (fast-io:fast-write-sequence session-id out))
-		     (fast-io:fast-write-byte 0 out))
+		 (cond ((and (tls13-enabled-p) (not (renegotiating-p session)))
+			;; TLS 1.3 middlebox compatibility mode (RFC 8446
+			;; D.4): a non-empty legacy_session_id, the same in a
+			;; second ClientHello
+			(unless legacy-session-id
+			  (setf legacy-session-id (get-random-octets 32)))
+			(fast-io:fast-write-byte 32 out)
+			(fast-io:fast-write-sequence legacy-session-id out))
+		       (resumable
+			(let ((session-id (get-session-id)))
+			  (fast-io:fast-write-byte (length session-id) out)
+			  (fast-io:fast-write-sequence session-id out)))
+		       (t
+			(fast-io:fast-write-byte 0 out)))
 		 ;; uint8 CipherSuite[2]
 		 ;; CipherSuite cipher_suites<2..2^16-2>;
-		 (fast-io:fast-write-sequence
-		  (integer-to-octets (length ciphers) 2) out)
-		 (fast-io:fast-write-sequence ciphers out)
+		 (let ((suites (cat-vectors (if (and (tls13-enabled-p)
+						     (not (renegotiating-p session)))
+						(tls13-cipher-suite-octets)
+						(make-octet-vector :length 0))
+					    (if (tls12-enabled-p)
+						ciphers
+						(make-octet-vector :length 0)))))
+		   (fast-io:fast-write-sequence
+		    (integer-to-octets (length suites) 2) out)
+		   (fast-io:fast-write-sequence suites out))
 		 ;; CompressionMethod compression_methods<1..2^8-1>
 		 ;; NULL compression
 		 (fast-io:fast-write-sequence (fast-io:octets-from #(1 0)) out)
@@ -804,13 +856,18 @@ one record"
 		 (let* ((extensions
 			  (fast-io:with-fast-output (ext)
 			    ;; Create extensions here
+			    ;; TLS 1.3: supported_versions, key_share, cookie
+			    (when (and (tls13-enabled-p) (not (renegotiating-p session)))
+			      (fast-io:fast-write-sequence
+			       (create-tls13-client-hello-extensions session) ext))
 			    ;; Secure renegotiation (RFC 5746)
-			    (fast-io:fast-write-sequence
-			     (create-renegotiation-info
-			      (if (renegotiating-p session)
-				  client-verify-data
-				  (make-octet-vector :length 0)))
-			     ext)
+			    (when (tls12-enabled-p)
+			      (fast-io:fast-write-sequence
+			       (create-renegotiation-info
+				(if (renegotiating-p session)
+				    client-verify-data
+				    (make-octet-vector :length 0)))
+			       ext))
 			    ;; Signature algorithms we accept
 			    (fast-io:fast-write-sequence
 			     (create-signature-algorithms) ext)
@@ -832,8 +889,11 @@ one record"
 		     (fast-io:fast-write-sequence
 		      (integer-to-octets ext-len 2) out)
 		     (fast-io:fast-write-sequence extensions out))))))
-      (send session +handshake+
-	    (add-handshake-header +client-hello+ msg)))))
+      (let ((client-hello (add-handshake-header +client-hello+ msg)))
+	;; Kept for a HelloRetryRequest's transcript
+	(unless client-hello-octets
+	  (setf client-hello-octets client-hello))
+	(send session +handshake+ client-hello)))))
 
 
 (defun parse-cipher-suite (cipher-suite session)
@@ -941,6 +1001,18 @@ one record"
       (error 'exception
 	     :log "Malformed ClientHello"
 	     :alert :decode-error)
+      ;; TLS 1.3 if the client offers it and we support it
+      (when (and (tls13-enabled-p)
+		 (not (renegotiating-p session))
+		 (tls13-offered-p (parse-hello-extensions extensions)))
+	(return-from handle-handshake
+	  (handle-tls13-client-hello session buffer random session_id cipher-suites
+				     compression-methods extensions)))
+      (unless (tls12-enabled-p)
+	(error 'exception
+	       :log "Client does not support TLS 1.3"
+	       :alert :protocol-version))
+      (setf (slot-value session 'protocol-version) :tls1.2)
       (setf hello-version (make-octet-vector :initial-contents version))
       (setf client-random random)
       (unless (evenp (length cipher-suites))
@@ -1309,10 +1381,34 @@ one record"
       (error 'exception
 	     :log "Malformed ServerHello message"
 	     :alert :decode-error)
+      ;; TLS 1.3, or a HelloRetryRequest
+      (let ((selected (tls13-selected-version extensions)))
+	(when selected
+	  (unless (and (= selected #x0304) (tls13-enabled-p)
+		       (not (renegotiating-p session)))
+	    (error 'exception
+		   :log "Server selected a version we did not offer"
+		   :alert :illegal-parameter))
+	  (return-from handle-handshake
+	    (handle-tls13-server-hello session random session_id cipher-suite
+				       compression-method extensions))))
+      (unless (and (tls12-enabled-p) (equalp version #(3 3)))
+	(error 'exception
+	       :log (format nil "Unsupported protocol version ~S" version)
+	       :alert :protocol-version))
+      ;; A server that supports TLS 1.3 marks the random of a downgraded
+      ;; handshake (RFC 8446 4.1.3)
+      (when (and (tls13-enabled-p) (not (renegotiating-p session))
+		 (tls13-downgrade-sentinel-p random))
+	(error 'exception
+	       :log "Downgrade from TLS 1.3 detected"
+	       :alert :illegal-parameter))
+      (setf (slot-value session 'protocol-version) :tls1.2)
       (setf server-random (subseq random 0))
       (when resumable
 	(setf session-id (subseq session_id 0)))
-      (unless (cipher-suite-supported-p cipher-suite session)
+      (unless (and (cipher-suite-supported-p cipher-suite session)
+		   (not (tls13-cipher-suite-p cipher-suite)))
 	(error 'exception
 	       :log "Server selected a cipher suite we did not offer"
 	       :alert :illegal-parameter))
@@ -1360,9 +1456,21 @@ one record"
 				       :alert :record-overflow))
 			       (t
 				(get-sequence stream length)))))
+	  ;; TLS 1.3 middlebox compatibility mode: ChangeCipherSpec records
+	  ;; during the handshake are ignored (RFC 8446 5)
+	  (when (and (eql (slot-value session 'protocol-version) :tls1.3)
+		     (= content-type +change-cipher-spec+))
+	    (unless (and (eql state :connecting) (equalp fragment #(1)))
+	      (error 'exception
+		     :log "Unexpected ChangeCipherSpec"
+		     :alert :unexpected-message))
+	    (return-from get-record (get-record session)))
 	  (if (eql :encrypted session-read-state)
-	      (setf fragment
-		    (ciphertext-to-compressed session content-type fragment)))
+	      (multiple-value-bind (content inner-type)
+		  (ciphertext-to-compressed session content-type fragment)
+		(setf fragment content)
+		(when inner-type
+		  (setf content-type inner-type))))
 	  ;; Incf the sequence number
 	  (incf sequence-number-read)
 	  ;; If an alert is received while connecting, signal an error
@@ -1464,11 +1572,13 @@ already read, if any."
 		(error 'exception
 		       :log "Unknown handshake message"
 		       :alert :decode-error))))
-      ;; Except for hello_request and finished messages, concatenate to handshake-messages
-      (and (/= (aref content 0) +finished+)
-	   (/= (aref content 0) +hello-request+)
-	   (setf handshake-messages
-		 (cat-vectors handshake-messages content))))))
+      ;; Except for hello_request and finished messages in TLS 1.2,
+      ;; concatenate to handshake-messages
+      (when (or (eql (slot-value session 'protocol-version) :tls1.3)
+		(and (/= (aref content 0) +finished+)
+		     (/= (aref content 0) +hello-request+)))
+	(setf handshake-messages
+	      (cat-vectors handshake-messages content))))))
 
 (defun get-application-data (session eof-error-p eof-value)
   "Get application data, take care of renegotiation transparently"
@@ -1482,7 +1592,11 @@ already read, if any."
 	   (multiple-value-bind (content-type content) (get-record session)
 	     (switch (content-type :test #'=)
 		     (+handshake+
-		      (cond ((and (= (aref content 0) +hello-request+)
+		      (cond ((eql (slot-value session 'protocol-version) :tls1.3)
+			     ;; NewSessionTicket, KeyUpdate (RFC 8446 4.6)
+			     (tls13-post-handshake session content)
+			     (go try-again))
+			    ((and (= (aref content 0) +hello-request+)
 				  (eql role :client))
 			     (if secure-renegotiation
 				 (initiate-connection session)
@@ -1511,10 +1625,14 @@ already read, if any."
 			 (if eof-error-p
 			     (error 'end-of-file)
 			     (return-from get-application-data eof-value)))
+			((or (= +fatal+ (aref content 0))
+			     ;; In TLS 1.3 every alert but close_notify ends
+			     ;; the connection (RFC 8446 6)
+			     (eql (slot-value session 'protocol-version) :tls1.3))
+			 (setf state :closed)
+			 (error 'tls-error :text (alert-record-to-text content)))
 			(t
-			 (if (= +fatal+ (aref content 0))
-			     (error 'tls-error :text (alert-record-to-text content))
-			     (warn (alert-record-to-text content))))))
+			 (warn (alert-record-to-text content)))))
 		     (+application-data+
 		      (return-from get-application-data content))
 		     (otherwise
@@ -1536,6 +1654,8 @@ already read, if any."
     ;; Get the server hello
     (setf handshake-stage +server-hello+)
     (get-handshake-message session)
+    (when (eql (slot-value session 'protocol-version) :tls1.3)
+      (return-from initiate-connection (tls13-client-handshake session)))
     
     ;; Get the server certificate if the key exchange method is not DH-anon
     (cond ((eql authentication-method :anon)
@@ -1598,6 +1718,8 @@ already read, if any."
     (or skip-hello
 	(progn (setf handshake-stage +client-hello+)
 	       (get-handshake-message session)))
+    (when (eql (slot-value session 'protocol-version) :tls1.3)
+      (return-from initiate-connection (tls13-server-handshake session)))
     ;; Send the server hello
     (send-handshake session :server-hello)
     ;; Send the server certificate
