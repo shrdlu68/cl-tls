@@ -191,7 +191,7 @@
 	(ironclad:make-cipher :aes
 			      :key endpoint-encryption-key
 			      :mode cipher-mode
-			      :initialization-vector (get-random-octets record-iv-length))
+			      :initialization-vector (subseq plaintext 0 record-iv-length))
 	plaintext :start record-iv-length))
       (:3des
        (ironclad:encrypt-in-place
@@ -199,7 +199,7 @@
 	 :3des
 	 :key endpoint-encryption-key
 	 :mode cipher-mode
-	 :initialization-vector (get-random-octets record-iv-length))
+	 :initialization-vector (subseq plaintext 0 record-iv-length))
 	plaintext :start record-iv-length))
       (:rc4
        (ironclad:encrypt-in-place encrypting-cipher-object plaintext)))))
@@ -355,8 +355,8 @@
 						      padding-length 1)
 						   :element-type 'octet)))
 	    ;; Write the IV
-	    (get-random-octets record-iv-length
-			       (subseq generic-block-cipher 0 record-iv-length))
+	    ;; (Must write into the record itself: a SUBSEQ here would be a copy.)
+	    (replace generic-block-cipher (get-random-octets record-iv-length))
 	    ;; Content
 	    (replace generic-block-cipher content
 		     :start1 record-iv-length
